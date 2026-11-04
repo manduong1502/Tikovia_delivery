@@ -1,11 +1,18 @@
 import { Router } from 'express';
-import { 
-  orderService, 
-  userService, 
-  customerService, 
-  shiftReportService, 
-  expenseService 
+import {
+  orderService,
+  userService,
+  customerService,
+  shiftReportService,
+  expenseService,
+  geoProxyService
 } from '../services/orderService';
+import {
+  loginRateLimiter,
+  recordLoginFailure,
+  clearLoginFailures,
+  extractAuthUser
+} from '../utils/security';
 
 export const router = Router();
 
@@ -13,27 +20,32 @@ export const router = Router();
 // 1. HEALTH CHECK
 // ==========================================================
 router.get('/health', (req, res) => {
-  res.json({ status: 'ok', time: new Date().toISOString() });
+  res.json({ status: 'ok', version: '2.0.0', time: new Date().toISOString() });
 });
 
 // ==========================================================
 // 2. AUTHENTICATION & USERS
 // ==========================================================
-router.post('/auth/login', async (req, res) => {
+router.post('/auth/login', loginRateLimiter, async (req, res) => {
   const { username, password } = req.body;
   if (!username || !password) {
-    return res.status(400).json({ error: 'Username and password are required' });
+    return res.status(400).json({ error: 'Vui lòng nhập tên đăng nhập và mật khẩu' });
   }
 
   try {
     const user = await userService.login(username, password);
     if (!user) {
+      recordLoginFailure(req);
       return res.status(401).json({ error: 'Sai tên đăng nhập hoặc mật khẩu' });
     }
+    clearLoginFailures(req);
     res.json(user);
-  } catch (error) {
+  } catch (error: any) {
     console.error('Login error:', error);
-    res.status(500).json({ error: 'Database error during login' });
+    if (error.message && error.message.includes('khóa')) {
+      return res.status(403).json({ error: error.message });
+    }
+    res.status(500).json({ error: 'Lỗi kết nối cơ sở dữ liệu khi đăng nhập' });
   }
 });
 
@@ -48,8 +60,9 @@ router.get('/users', async (req, res) => {
 });
 
 router.get('/users/drivers', async (req, res) => {
+  const includeInactive = req.query.all === 'true';
   try {
-    const drivers = await userService.getDrivers();
+    const drivers = await userService.getDrivers(includeInactive);
     res.json(drivers);
   } catch (error) {
     console.error('Get drivers error:', error);
@@ -58,17 +71,40 @@ router.get('/users/drivers', async (req, res) => {
 });
 
 router.post('/users/drivers', async (req, res) => {
-  const { username, password, fullName, phone } = req.body;
+  const { username, password, fullName, phone, role } = req.body;
   if (!username || !fullName) {
     return res.status(400).json({ error: 'Username and fullName are required' });
   }
 
   try {
-    const driver = await userService.createDriver({ username, password, fullName, phone });
+    const driver = await userService.createDriver({ username, password, fullName, phone, role });
     res.status(201).json(driver);
   } catch (error) {
     console.error('Create driver error:', error);
     res.status(500).json({ error: 'Failed to create driver' });
+  }
+});
+
+router.put('/users/:id', async (req, res) => {
+  const { id } = req.params;
+  const { fullName, phone, password, status, role } = req.body;
+  try {
+    const updated = await userService.updateUser(id, { fullName, phone, password, status, role });
+    res.json(updated);
+  } catch (error: any) {
+    console.error('Update user error:', error);
+    res.status(500).json({ error: error.message || 'Failed to update user' });
+  }
+});
+
+router.delete('/users/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    const result = await userService.deleteUser(id);
+    res.json(result);
+  } catch (error: any) {
+    console.error('Delete user error:', error);
+    res.status(400).json({ error: error.message || 'Failed to delete user' });
   }
 });
 
@@ -97,6 +133,17 @@ router.post('/customers', async (req, res) => {
   } catch (error) {
     console.error('Create customer error:', error);
     res.status(500).json({ error: 'Failed to create customer' });
+  }
+});
+
+router.delete('/customers/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    const result = await customerService.deleteCustomer(id);
+    res.json(result);
+  } catch (error) {
+    console.error('Delete customer error:', error);
+    res.status(500).json({ error: 'Failed to delete customer' });
   }
 });
 
@@ -144,15 +191,46 @@ router.post('/orders', async (req, res) => {
   }
 });
 
+router.put('/orders/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    const updated = await orderService.updateOrderFull(id, req.body);
+    res.json(updated);
+  } catch (error: any) {
+    console.error('Update order full error:', error);
+    res.status(500).json({ error: error.message || 'Failed to update order' });
+  }
+});
+
 router.put('/orders/:id/status', async (req, res) => {
   const { id } = req.params;
-  const { status, podImageUrl, podSignature, note, codAmount, completedAtFormatted, overtimeString, driverId, driverName } = req.body;
+  const {
+    status,
+    podImageUrl,
+    podSignature,
+    podAddress,
+    podTimestamp,
+    note,
+    codAmount,
+    paymentMethod,
+    cancelReason,
+    isSettled,
+    completedAtFormatted,
+    overtimeString,
+    driverId,
+    driverName
+  } = req.body;
   try {
-    const updated = await orderService.updateStatus(id, status, { 
-      podImageUrl, 
-      podSignature, 
-      note, 
+    const updated = await orderService.updateStatus(id, status, {
+      podImageUrl,
+      podSignature,
+      podAddress,
+      podTimestamp,
+      note,
       codAmount,
+      paymentMethod,
+      cancelReason,
+      isSettled,
       completedAtFormatted,
       overtimeString,
       driverId,
@@ -180,6 +258,12 @@ router.put('/orders/:id/assign', async (req, res) => {
 router.delete('/orders/:id', async (req, res) => {
   const { id } = req.params;
   try {
+    const authUser = extractAuthUser(req);
+    if (authUser && authUser.role === 'DRIVER') {
+      return res.status(403).json({
+        error: 'Tài xế không được phép xóa vĩnh viễn đơn hàng. Vui lòng chọn Báo sự cố / Hủy đơn.'
+      });
+    }
     const result = await orderService.deleteOrder(id);
     res.json(result);
   } catch (error) {
@@ -255,7 +339,7 @@ router.post('/shifts/confirm', async (req, res) => {
 });
 
 // ==========================================================
-// 7. EXPENSES (Quản lý chi phí kế toán)
+// 7. EXPENSES & DAILY SUMMARIES (Quản lý chi phí & Chốt sổ kế toán)
 // ==========================================================
 router.get('/expenses', async (req, res) => {
   try {
@@ -282,3 +366,133 @@ router.post('/expenses', async (req, res) => {
   }
 });
 
+router.delete('/expenses/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    const result = await expenseService.deleteExpense(id);
+    res.json(result);
+  } catch (error) {
+    console.error('Delete expense error:', error);
+    res.status(500).json({ error: 'Failed to delete expense' });
+  }
+});
+
+router.get('/summaries', async (req, res) => {
+  try {
+    const summaries = await expenseService.getDailySummaries();
+    res.json(summaries);
+  } catch (error) {
+    console.error('Get daily summaries error:', error);
+    res.status(500).json({ error: 'Failed to fetch daily summaries' });
+  }
+});
+
+router.post('/summaries', async (req, res) => {
+  try {
+    const result = await expenseService.saveDailySummary(req.body);
+    res.json(result);
+  } catch (error) {
+    console.error('Save daily summary error:', error);
+    res.status(500).json({ error: 'Failed to save daily summary' });
+  }
+});
+
+// ==========================================================
+// 8. GEOCODING PROXY (Có Cache PostgreSQL chống giới hạn Nominatim)
+// ==========================================================
+router.get('/geo/reverse', async (req, res) => {
+  const lat = parseFloat(req.query.lat as string);
+  const lng = parseFloat(req.query.lng as string);
+  if (isNaN(lat) || isNaN(lng)) {
+    return res.status(400).json({ error: 'Invalid lat/lng' });
+  }
+  try {
+    const displayName = await geoProxyService.reverseGeocode(lat, lng);
+    res.json({ display_name: displayName });
+  } catch (error) {
+    res.json({ display_name: `Tọa độ: ${lat.toFixed(6)}, ${lng.toFixed(6)}` });
+  }
+});
+
+router.get('/geo/search', async (req, res) => {
+  const q = req.query.q as string;
+  if (!q || q.trim().length < 2) {
+    return res.json([]);
+  }
+  try {
+    const results = await geoProxyService.searchAddress(q);
+    res.json(results);
+  } catch (error) {
+    res.json([]);
+  }
+});
+
+// ==========================================================
+// 9. KIOTVIET POS INTEGRATION PROXY
+// ==========================================================
+router.post('/kiotviet/token', async (req, res) => {
+  const { client_id, client_secret } = req.body;
+  if (!client_id || !client_secret) {
+    return res.status(400).json({ error: 'Thiếu client_id hoặc client_secret' });
+  }
+
+  try {
+    const params = new URLSearchParams();
+    params.append('scopes', 'PublicApi.Access');
+    params.append('grant_type', 'client_credentials');
+    params.append('client_id', client_id);
+    params.append('client_secret', client_secret);
+
+    const response = await fetch('https://id.kiotviet.vn/connect/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: params.toString()
+    });
+
+    if (!response.ok) {
+      const errText = await response.text();
+      return res.status(response.status).json({ error: 'Xác thực KiotViet thất bại', details: errText });
+    }
+
+    const data = await response.json();
+    res.json(data);
+  } catch (error: any) {
+    console.error('KiotViet token proxy error:', error);
+    res.status(500).json({ error: error.message || 'Lỗi kết nối KiotViet ID' });
+  }
+});
+
+router.get('/kiotviet/proxy', async (req, res) => {
+  const targetUrl = req.query.url as string;
+  const token = req.query.token as string;
+  const retailer = req.query.retailer as string;
+
+  if (!targetUrl || !token || !retailer) {
+    return res.status(400).json({ error: 'Thiếu tham số url, token hoặc retailer' });
+  }
+
+  // Chỉ cho phép proxy tới domain chính thức của KiotViet để chống SSRF
+  if (!targetUrl.startsWith('https://public.kiotapi.com/')) {
+    return res.status(403).json({ error: 'URL đích không hợp lệ (Chỉ cho phép public.kiotapi.com)' });
+  }
+
+  try {
+    const response = await fetch(targetUrl, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Retailer: retailer
+      }
+    });
+
+    if (!response.ok) {
+      return res.status(response.status).json({ error: `KiotViet API returned ${response.status}` });
+    }
+
+    const data = await response.json();
+    res.json(data);
+  } catch (error: any) {
+    console.error('KiotViet proxy error:', error);
+    res.status(500).json({ error: error.message || 'Lỗi truy vấn KiotViet API' });
+  }
+});

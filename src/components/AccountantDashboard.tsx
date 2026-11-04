@@ -1,11 +1,19 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import * as L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { Order, OrderStatus } from '../types';
-import { getCurrentUser, getShiftReports, getExpenses, saveExpenses, confirmShiftReport } from '../services/authService';
+import { Order, OrderStatus, isTodayDate, parseFlexibleDate, getOrderActualCOD } from '../types';
+import {
+    getCurrentUser,
+    getShiftReports,
+    getExpenses,
+    saveExpenses,
+    deleteExpense,
+    confirmShiftReport,
+    getDailySummaries,
+    saveDailySummary
+} from '../services/authService';
 import { subscribeToDrivers } from '../services/trackingService';
 import { getOrders } from '../services/mockDb';
-import { APP_CONFIG } from '../../config';
 import CameraCapture from './CameraCapture';
 
 interface AccountantDashboardProps {
@@ -48,56 +56,6 @@ const getDirectDriveUrl = (url: string | undefined | null) => {
     return url;
 };
 
-// --- HÀM KIỂM TRA NGÀY HÔM NAY CHỐNG LỖI ĐỊNH DẠNG ---
-const isToday = (dateInput: any) => {
-    if (!dateInput) return false;
-    let dateObj: Date | null = null;
-    
-    const dateString = String(dateInput).trim();
-    if (dateString.includes('/')) {
-        // "15:21:02 13/3/2026" or "13/03/2026"
-        let parts = dateString.split(/[ \/:]+/);
-        
-        // if starts with time (like "15 21 02 13 3 2026")
-        if (dateString.includes(':') && parts.length >= 6) {
-            // Check if first part looks like hour or day
-            if (dateString.indexOf(':') < dateString.indexOf('/')) {
-                // "15:21:02 13/3/2026" -> [15, 21, 02, 13, 3, 2026]
-                const day = parseInt(parts[3], 10);
-                const month = parseInt(parts[4], 10) - 1;
-                const year = parseInt(parts[5], 10);
-                dateObj = new Date(year, month, day, parseInt(parts[0], 10), parseInt(parts[1], 10), parseInt(parts[2], 10));
-            } else {
-                // "13/3/2026 15:21:02" -> [13, 3, 2026, 15, 21, 02]
-                const day = parseInt(parts[0], 10);
-                const month = parseInt(parts[1], 10) - 1;
-                const year = parseInt(parts[2], 10);
-                dateObj = new Date(year, month, day, parseInt(parts[3], 10), parseInt(parts[4], 10), parseInt(parts[5], 10));
-            }
-        } 
-        // "13/03/2026"
-        else if (parts.length >= 3) {
-            const day = parseInt(parts[0], 10);
-            const month = parseInt(parts[1], 10) - 1;
-            const year = parseInt(parts[2], 10);
-            dateObj = new Date(year, month, day);
-        } else {
-            dateObj = new Date(dateString);
-        }
-    } else {
-         dateObj = new Date(dateInput);
-    }
-
-    if (!dateObj || isNaN(dateObj.getTime())) {
-        return false;
-    }
-
-    const today = new Date();
-    return dateObj.getDate() === today.getDate() &&
-        dateObj.getMonth() === today.getMonth() &&
-        dateObj.getFullYear() === today.getFullYear();
-};
-
 const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initialOrders, onBack }) => {
     const currentUser = getCurrentUser();
     const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'MAP' | 'SHIFT_REPORTS' | 'EXPENSES' | 'SUMMARY'>('OVERVIEW');
@@ -107,11 +65,17 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
     const [ordersData, setOrdersData] = useState<Order[]>(initialOrders);
     const [shiftReports, setShiftReports] = useState<any[]>([]);
     const [expensesList, setExpensesList] = useState<any[]>([]);
+    const [dailySummaries, setDailySummaries] = useState<any[]>([]);
     const [isRefreshing, setIsRefreshing] = useState(false);
     const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
     const [confirmingId, setConfirmingId] = useState<string | null>(null);
-    const [previewImages, setPreviewImages] = useState<string[]>([]); // Sửa thành mảng để xem nhiều ảnh
+    const [previewImages, setPreviewImages] = useState<string[]>([]);
     const [currentPreviewIndex, setCurrentPreviewIndex] = useState<number>(0);
+
+    // Filter states for Overview & Shift Reports
+    const [dateFilter, setDateFilter] = useState<'TODAY' | 'YESTERDAY' | 'WEEK' | 'ALL'>('TODAY');
+    const [searchQuery, setSearchQuery] = useState('');
+    const [shiftFilter, setShiftFilter] = useState<'TODAY' | 'PENDING' | 'ALL'>('TODAY');
 
     // Expense Form states
     const [expenseRows, setExpenseRows] = useState<ExpenseRow[]>([{ id: Date.now().toString(), note: '', amount: '', image: '' }]);
@@ -120,7 +84,7 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
     const [expenseMessage, setExpenseMessage] = useState('');
 
     const [isSavingSummary, setIsSavingSummary] = useState(false);
-    const [summaryMessage, setSummaryMessage] = useState<{type: 'success' | 'error', text: string} | null>(null);
+    const [summaryMessage, setSummaryMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
     const mapContainerRef = useRef<HTMLDivElement>(null);
     const mapInstanceRef = useRef<any>(null);
@@ -133,17 +97,18 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
     const fetchAccountingData = async () => {
         setIsRefreshing(true);
         try {
-            const [reports, exps, latestOrders] = await Promise.all([
+            const [reports, exps, latestOrders, summaries] = await Promise.all([
                 getShiftReports(),
                 getExpenses(),
-                getOrders()
+                getOrders(),
+                getDailySummaries()
             ]);
-            // Ép kiểu mảng để chống lỗi nếu API chưa sẵn sàng
             setShiftReports(Array.isArray(reports) ? reports : []);
             setExpensesList(Array.isArray(exps) ? exps : []);
             if (Array.isArray(latestOrders)) setOrdersData(latestOrders);
+            setDailySummaries(Array.isArray(summaries) ? summaries : []);
         } catch (error) {
-            console.error("Lỗi lấy dữ liệu kế toán:", error);
+            console.error('Lỗi lấy dữ liệu kế toán:', error);
         } finally {
             setIsRefreshing(false);
         }
@@ -155,11 +120,21 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
             for (const id of reportIds) {
                 await confirmShiftReport(id);
             }
-            fetchAccountingData(); // Load lại dữ liệu ngay lập tức
+            await fetchAccountingData();
         } catch (error) {
-            alert("Lỗi xác nhận: " + error);
+            alert('Lỗi xác nhận: ' + error);
         } finally {
             setConfirmingId(null);
+        }
+    };
+
+    const handleDeleteExpenseItem = async (id: string) => {
+        if (!window.confirm('Bạn có chắc muốn xóa khoản chi này?')) return;
+        const ok = await deleteExpense(id);
+        if (ok) {
+            await fetchAccountingData();
+        } else {
+            alert('Không thể xóa khoản chi trên máy chủ.');
         }
     };
 
@@ -179,10 +154,49 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
         return;
     }, [activeTab]);
 
+    const matchesDateFilter = (dateInput: any, filter: 'TODAY' | 'YESTERDAY' | 'WEEK' | 'ALL') => {
+        if (filter === 'ALL') return true;
+        if (filter === 'TODAY') return isTodayDate(dateInput);
+        const d = parseFlexibleDate(dateInput);
+        if (!d) return false;
+        const now = new Date();
+        if (filter === 'YESTERDAY') {
+            const yesterday = new Date(now);
+            yesterday.setDate(now.getDate() - 1);
+            return (
+                d.getDate() === yesterday.getDate() &&
+                d.getMonth() === yesterday.getMonth() &&
+                d.getFullYear() === yesterday.getFullYear()
+            );
+        }
+        if (filter === 'WEEK') {
+            const sevenDaysAgo = new Date(now);
+            sevenDaysAgo.setDate(now.getDate() - 7);
+            sevenDaysAgo.setHours(0, 0, 0, 0);
+            return d >= sevenDaysAgo;
+        }
+        return true;
+    };
+
+    const filteredOverviewOrders = useMemo(() => {
+        return ordersData.filter(o => {
+            if (!matchesDateFilter(o.createdAt, dateFilter)) return false;
+            if (searchQuery.trim()) {
+                const q = searchQuery.toLowerCase().trim();
+                const matchId = (o.id || '').toLowerCase().includes(q);
+                const matchName = (o.customerName || '').toLowerCase().includes(q);
+                const matchDriver = (o.driverName || '').toLowerCase().includes(q);
+                const matchRoute = (o.routeId || '').toLowerCase().includes(q);
+                if (!matchId && !matchName && !matchDriver && !matchRoute) return false;
+            }
+            return true;
+        });
+    }, [ordersData, dateFilter, searchQuery]);
+
     useEffect(() => {
         if (activeTab === 'MAP' && mapContainerRef.current && !mapInstanceRef.current) {
-            const centerLat = ordersData.length > 0 ? ordersData[0].location.lat : 16.0123;
-            const centerLng = ordersData.length > 0 ? ordersData[0].location.lng : 108.2133;
+            const centerLat = ordersData.length > 0 ? ordersData[0].location.lat : 16.0471;
+            const centerLng = ordersData.length > 0 ? ordersData[0].location.lng : 108.2068;
 
             const map = L.map(mapContainerRef.current).setView([centerLat, centerLng], 13);
             L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -193,12 +207,14 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
             setTimeout(() => {
                 try {
                     map.invalidateSize(true);
-                    const todayMapOrders = ordersData.filter(o => isToday(o.createdAt));
+                    const todayMapOrders = ordersData.filter(o => isTodayDate(o.createdAt) && o.location.lat && o.location.lng);
                     if (todayMapOrders.length > 0) {
                         const bounds = L.latLngBounds(todayMapOrders.map(o => [o.location.lat, o.location.lng]));
                         map.fitBounds(bounds, { padding: [50, 50] });
                     }
-                } catch (e) { console.warn('fitBounds failed', e); }
+                } catch (e) {
+                    console.warn('fitBounds failed', e);
+                }
             }, 300);
 
             mapInstanceRef.current = map;
@@ -211,7 +227,7 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
             });
 
             const markers = L.featureGroup();
-            const todayMapOrders = ordersData.filter(o => isToday(o.createdAt));
+            const todayMapOrders = ordersData.filter(o => isTodayDate(o.createdAt) && o.location.lat && o.location.lng);
             todayMapOrders.forEach((order: Order) => {
                 let color = '#3b82f6';
                 if (order.status === OrderStatus.DELIVERED) color = '#22c55e';
@@ -254,47 +270,98 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
     }, [activeTab, ordersData, liveDrivers]);
 
     // --- TÍNH TOÁN DATA ---
-    const todayOrders = ordersData.filter(o => isToday(o.createdAt));
-    const totalRevenue = todayOrders.reduce((sum, o) => sum + (o.codTransaction?.amount || 0), 0);
-    const pendingRevenue = todayOrders.filter(o => o.status !== OrderStatus.DELIVERING && o.status !== OrderStatus.CANCELED).reduce((sum, o) => sum + (o.orderValue || 0), 0);
-    const statusCounts = todayOrders.reduce((acc, o) => { acc[o.status] = (acc[o.status] || 0) + 1; return acc; }, {} as Record<string, number>);
-    const activeDriversCount = new Set(todayOrders.filter(o => o.status === OrderStatus.DELIVERING || o.status === OrderStatus.ASSIGNED).map(o => o.driverName)).size;
+    const totalRevenue = filteredOverviewOrders.reduce((sum, o) => sum + (getOrderActualCOD(o) || 0), 0);
+    const pendingRevenue = filteredOverviewOrders
+        .filter(o => o.status !== OrderStatus.DELIVERED && o.status !== OrderStatus.CANCELED)
+        .reduce((sum, o) => sum + (o.orderValue || 0), 0);
+    const statusCounts = filteredOverviewOrders.reduce((acc, o) => {
+        acc[o.status] = (acc[o.status] || 0) + 1;
+        return acc;
+    }, {} as Record<string, number>);
+    const activeDriversCount = new Set(
+        filteredOverviewOrders
+            .filter(o => o.status === OrderStatus.DELIVERING || o.status === OrderStatus.ASSIGNED || o.status === OrderStatus.ARRIVED)
+            .map(o => o.driverName)
+    ).size;
 
-    // Sử dụng mảng an toàn
+    const handleExportAccountingCSV = () => {
+        const headers = ['Mã đơn', 'Thời gian', 'Tuyến', 'Tài xế', 'Khách hàng', 'SĐT', 'Địa chỉ', 'Tiền hàng', 'Thực thu COD', 'Hình thức TT', 'Đã nộp ca', 'Trạng thái'];
+        const rows = filteredOverviewOrders.map(o => {
+            const actualCOD = getOrderActualCOD(o);
+            return [
+                o.id,
+                o.createdAt || '',
+                o.routeId || '',
+                o.driverName || '',
+                `"${(o.customerName || '').replace(/"/g, '""')}"`,
+                o.customerPhone || '',
+                `"${(o.address || '').replace(/"/g, '""')}"`,
+                o.orderValue || 0,
+                actualCOD !== null ? actualCOD : '',
+                o.paymentMethod === 'BANK_TRANSFER' ? 'Chuyển khoản' : 'Tiền mặt',
+                o.isSettled ? 'Đã nộp' : 'Chưa nộp',
+                statusLabels[o.status] || o.status
+            ].join(',');
+        });
+        const csvContent = '\uFEFF' + [headers.join(','), ...rows].join('\n');
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.setAttribute('download', `ke-toan-tikovia-${new Date().toISOString().slice(0, 10)}.csv`);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+    };
+
     const safeShiftReports = Array.isArray(shiftReports) ? shiftReports : [];
     const safeExpensesList = Array.isArray(expensesList) ? expensesList : [];
 
-    const todaysReports = safeShiftReports.filter(r => isToday(r.timestamp));
-    const totalTodayShiftMoney = todaysReports.reduce((sum, r) => sum + (Number(r.totalCOD) || 0) - (Number(r.additionalFee) || 0), 0);
+    const isReportConfirmed = (r: any) => r.status === 'Đã xác nhận' || r.status === 'CONFIRMED';
+
+    const filteredShiftReports = safeShiftReports.filter(r => {
+        if (shiftFilter === 'TODAY') return isTodayDate(r.timestamp);
+        if (shiftFilter === 'PENDING') return !isReportConfirmed(r);
+        return true;
+    });
+
+    const pendingReportsCount = safeShiftReports.filter(r => !isReportConfirmed(r)).length;
+
+    const totalDisplayedShiftMoney = filteredShiftReports.reduce(
+        (sum, r) => sum + (Number(r.totalCOD) || 0) - (Number(r.additionalFee) || 0),
+        0
+    );
 
     // Group reports by driverName
-    const reportsByDriver = todaysReports.reduce((acc, report) => {
+    const reportsByDriver = filteredShiftReports.reduce((acc, report) => {
         const name = report.driverName || 'Khác';
         if (!acc[name]) {
-            acc[name] = { 
-                driverName: name, 
-                reports: [], 
-                totalThucNop: 0, 
-                totalCOD: 0, 
-                totalFee: 0, 
-                images: [], 
-                idList: [], 
-                allConfirmed: true 
+            acc[name] = {
+                driverName: name,
+                reports: [],
+                totalThucNop: 0,
+                totalCOD: 0,
+                totalFee: 0,
+                images: [],
+                idList: [],
+                unconfirmedIds: [],
+                allConfirmed: true
             };
         }
-        
+
         acc[name].reports.push(report);
-        acc[name].totalCOD += (Number(report.totalCOD) || 0);
-        acc[name].totalFee += (Number(report.additionalFee) || 0);
-        
+        acc[name].totalCOD += Number(report.totalCOD) || 0;
+        acc[name].totalFee += Number(report.additionalFee) || 0;
+
         const thucNop = (Number(report.totalCOD) || 0) - (Number(report.additionalFee) || 0);
         acc[name].totalThucNop += thucNop;
         acc[name].idList.push(report.id);
-        
-        if (report.status !== 'Đã xác nhận') {
+
+        if (!isReportConfirmed(report)) {
             acc[name].allConfirmed = false;
+            acc[name].unconfirmedIds.push(report.id);
         }
-        
+
         if (report.feeImage) acc[name].images.push(report.feeImage);
         if (report.shiftImages) {
             if (Array.isArray(report.shiftImages)) {
@@ -302,9 +369,11 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
             } else if (typeof report.shiftImages === 'string') {
                 const str = report.shiftImages;
                 if (str.startsWith('[')) {
-                    try { acc[name].images.push(...JSON.parse(str)); } catch(e){}
+                    try {
+                        acc[name].images.push(...JSON.parse(str));
+                    } catch (e) {}
                 } else {
-                    acc[name].images.push(...str.split(/[\n,]+/).map((i: string)=>i.trim()).filter(Boolean));
+                    acc[name].images.push(...str.split(/[\n,]+/).map((i: string) => i.trim()).filter(Boolean));
                 }
             }
         }
@@ -312,8 +381,19 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
 
         return acc;
     }, {} as Record<string, any>);
-    
-    const groupedReports = Object.values(reportsByDriver) as Array<{ driverName: string, reports: any[], totalThucNop: number, totalCOD: number, totalFee: number, images: string[], idList: string[], allConfirmed: boolean }>;
+
+    const groupedReports = Object.values(reportsByDriver) as Array<{
+        driverName: string;
+        reports: any[];
+        totalThucNop: number;
+        totalCOD: number;
+        totalFee: number;
+        images: string[];
+        idList: string[];
+        unconfirmedIds: string[];
+        allConfirmed: boolean;
+    }>;
+
     // --- XỬ LÝ NHẬP CHI TIÊU ĐỘNG ---
     const handleExpenseChange = (index: number, field: keyof ExpenseRow, value: string) => {
         const newRows = [...expenseRows];
@@ -341,7 +421,9 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
     };
 
     const submitExpenses = async () => {
-        const validExpenses = expenseRows.filter(r => r.note.trim() !== '' && (parseInt(String(r.amount).replace(/\D/g, '')) || 0) > 0);
+        const validExpenses = expenseRows.filter(
+            r => r.note.trim() !== '' && (parseInt(String(r.amount).replace(/\D/g, '')) || 0) > 0
+        );
         if (validExpenses.length === 0) {
             setExpenseMessage('Vui lòng nhập ít nhất 1 khoản chi hợp lệ');
             setTimeout(() => setExpenseMessage(''), 3000);
@@ -357,10 +439,10 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                 timestamp: new Date().toLocaleString('vi-VN')
             }));
 
-            await saveExpenses(formattedExpenses, currentUser?.fullName || "Kế toán");
+            await saveExpenses(formattedExpenses, currentUser?.fullName || 'Kế toán');
             setExpenseMessage('Lưu khoản chi thành công!');
             setExpenseRows([{ id: Date.now().toString(), note: '', amount: '', image: '' }]);
-            fetchAccountingData();
+            await fetchAccountingData();
         } catch (error) {
             setExpenseMessage('Lỗi khi lưu. Vui lòng thử lại.');
         } finally {
@@ -379,7 +461,7 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
         safeShiftReports.forEach(r => {
             const amount = (Number(r.totalCOD) || 0) - (Number(r.additionalFee) || 0);
             totalThuAllTime += amount;
-            if (isToday(r.timestamp)) {
+            if (isTodayDate(r.timestamp)) {
                 totalThuToday += amount;
             }
         });
@@ -387,7 +469,7 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
         safeExpensesList.forEach(e => {
             const amount = Number(e.amount) || 0;
             totalChiAllTime += amount;
-            if (isToday(e.timestamp)) {
+            if (isTodayDate(e.timestamp)) {
                 totalChiToday += amount;
             }
         });
@@ -404,36 +486,30 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
     };
 
     const handleSaveSummary = async () => {
-        if (!window.confirm('Bạn có chắc muốn lưu tồn quỹ hôm nay vào hệ thống không?')) return;
-        
+        if (!window.confirm('Bạn có chắc muốn lưu chốt sổ tồn quỹ hôm nay vào hệ thống không?')) return;
+
         setIsSavingSummary(true);
         setSummaryMessage(null);
-        
+
         const currentData = calculateSummary();
-        
-        const payload = {
-            action: 'saveDailySummary',
-            date: new Date().toLocaleString('vi-VN'),
-            previousBalance: currentData.previousBalance,
-            totalThu: currentData.todayThu,
-            totalChi: currentData.todayChi,
-            currentBalance: currentData.currentBalance,
-            accountantName: currentUser?.fullName || "Kế toán"
-        };
+        const todayDateStr = new Date().toLocaleDateString('vi-VN');
 
         try {
-            const response = await fetch(APP_CONFIG.GOOGLE_SCRIPT_URL, {
-                method: 'POST',
-                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-                body: JSON.stringify(payload)
+            const ok = await saveDailySummary({
+                date: todayDateStr,
+                previousBalance: currentData.previousBalance,
+                totalThu: currentData.todayThu,
+                totalChi: currentData.todayChi,
+                currentBalance: currentData.currentBalance,
+                accountantName: currentUser?.fullName || 'Kế toán'
             });
-            const result = await response.json();
-            
-            if (result.status === 'success') {
-                setSummaryMessage({ type: 'success', text: 'Chốt sổ hôm nay thành công!' });
-                localStorage.setItem('lastSummaryDate', new Date().toLocaleDateString('vi-VN'));
+
+            if (ok) {
+                setSummaryMessage({ type: 'success', text: 'Chốt sổ hôm nay thành công! Đã lưu vào Cơ sở dữ liệu & Google Sheets.' });
+                localStorage.setItem('lastSummaryDate', todayDateStr);
+                await fetchAccountingData();
             } else {
-                throw new Error(result.message || 'Lỗi lưu dữ liệu');
+                throw new Error('Lỗi lưu dữ liệu');
             }
         } catch (error) {
             setSummaryMessage({ type: 'error', text: 'Lỗi không thể chốt sổ, vui lòng thử lại.' });
@@ -445,7 +521,6 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
 
     const summaryData = calculateSummary();
     const todayStrDisplay = new Date().toLocaleDateString('vi-VN');
-    const isAlreadySavedSummary = localStorage.getItem('lastSummaryDate') === todayStrDisplay;
 
     if (activeCameraRow) {
         return <CameraCapture onCapture={handleExpenseImageCapture} onCancel={() => setActiveCameraRow(null)} />;
@@ -458,16 +533,33 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                     <h1 className="font-bold text-gray-800 text-lg">Kế toán viên</h1>
                     <span className="text-xs text-gray-500 font-medium">Xin chào, {currentUser?.fullName}</span>
                 </div>
-                <button onClick={onBack} className="text-red-500 font-medium text-sm flex items-center gap-1 bg-red-50 px-4 py-2 rounded-full transition-colors active:scale-95">
-                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" /></svg>
-                    Đăng xuất
-                </button>
+                <div className="flex items-center gap-2">
+                    <button
+                        onClick={handleExportAccountingCSV}
+                        className="text-xs font-bold bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded-full transition-colors flex items-center gap-1"
+                        title="Xuất báo cáo ra Excel (.csv)"
+                    >
+                        <svg className="w-4 h-4 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>
+                        Xuất Excel
+                    </button>
+                    <button onClick={onBack} className="text-red-500 font-medium text-sm flex items-center gap-1 bg-red-50 px-4 py-2 rounded-full transition-colors active:scale-95">
+                        <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" /></svg>
+                        Đăng xuất
+                    </button>
+                </div>
             </div>
 
             <div className="flex bg-white border-b border-gray-200 overflow-x-auto no-scrollbar flex-none">
                 <button onClick={() => setActiveTab('OVERVIEW')} className={`px-4 py-3 text-[13px] font-bold border-b-2 whitespace-nowrap transition-colors ${activeTab === 'OVERVIEW' ? 'border-blue-600 text-blue-600' : 'border-transparent text-gray-500 hover:bg-gray-50'}`}>Tổng quan</button>
                 <button onClick={() => setActiveTab('MAP')} className={`px-4 py-3 text-[13px] font-bold border-b-2 whitespace-nowrap transition-colors ${activeTab === 'MAP' ? 'border-blue-600 text-blue-600' : 'border-transparent text-gray-500 hover:bg-gray-50'}`}>Bản đồ Live</button>
-                <button onClick={() => setActiveTab('SHIFT_REPORTS')} className={`px-4 py-3 text-[13px] font-bold border-b-2 whitespace-nowrap transition-colors ${activeTab === 'SHIFT_REPORTS' ? 'border-blue-600 text-blue-600' : 'border-transparent text-gray-500 hover:bg-gray-50'}`}>Chốt ca</button>
+                <button onClick={() => setActiveTab('SHIFT_REPORTS')} className={`px-4 py-3 text-[13px] font-bold border-b-2 whitespace-nowrap transition-colors relative ${activeTab === 'SHIFT_REPORTS' ? 'border-blue-600 text-blue-600' : 'border-transparent text-gray-500 hover:bg-gray-50'}`}>
+                    Chốt ca
+                    {pendingReportsCount > 0 && (
+                        <span className="ml-1.5 bg-red-500 text-white text-[10px] px-1.5 py-0.5 rounded-full">
+                            {pendingReportsCount}
+                        </span>
+                    )}
+                </button>
                 <button onClick={() => setActiveTab('EXPENSES')} className={`px-4 py-3 text-[13px] font-bold border-b-2 whitespace-nowrap transition-colors ${activeTab === 'EXPENSES' ? 'border-blue-600 text-blue-600' : 'border-transparent text-gray-500 hover:bg-gray-50'}`}>Tổng chi</button>
                 <button onClick={() => setActiveTab('SUMMARY')} className={`px-4 py-3 text-[13px] font-bold border-b-2 whitespace-nowrap transition-colors ${activeTab === 'SUMMARY' ? 'border-blue-600 text-blue-600' : 'border-transparent text-gray-500 hover:bg-gray-50'}`}>Tổng kết</button>
             </div>
@@ -475,6 +567,33 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
             <div className="flex-1 overflow-y-auto no-scrollbar pb-10">
                 {activeTab === 'OVERVIEW' && (
                     <div className="p-4 space-y-4">
+                        {/* Bộ lọc thời gian & Tìm kiếm */}
+                        <div className="bg-white p-3 rounded-xl border border-gray-100 shadow-sm space-y-2.5">
+                            <div className="flex flex-wrap gap-1.5">
+                                {([
+                                    { key: 'TODAY', label: 'Hôm nay' },
+                                    { key: 'YESTERDAY', label: 'Hôm qua' },
+                                    { key: 'WEEK', label: '7 ngày' },
+                                    { key: 'ALL', label: 'Tất cả' }
+                                ] as const).map(item => (
+                                    <button
+                                        key={item.key}
+                                        onClick={() => setDateFilter(item.key)}
+                                        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${dateFilter === item.key ? 'bg-blue-600 text-white shadow-sm' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}
+                                    >
+                                        {item.label}
+                                    </button>
+                                ))}
+                            </div>
+                            <input
+                                type="text"
+                                value={searchQuery}
+                                onChange={(e) => setSearchQuery(e.target.value)}
+                                placeholder="Tìm mã đơn, tên khách, tài xế, tuyến..."
+                                className="w-full text-xs p-2.5 bg-gray-50 border border-gray-200 rounded-lg outline-none focus:bg-white focus:border-blue-500"
+                            />
+                        </div>
+
                         <div className="grid grid-cols-2 gap-3">
                             <div className="bg-white p-4 rounded-xl border border-gray-100 shadow-sm">
                                 <div className="text-gray-400 text-xs uppercase font-bold mb-1">Doanh thu thực tế</div>
@@ -490,13 +609,13 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                             </div>
                             <div className="bg-white p-4 rounded-xl border border-gray-100 shadow-sm">
                                 <div className="text-gray-400 text-xs uppercase font-bold mb-1">Đã hoàn tất</div>
-                                <div className="text-xl font-bold text-gray-800">{statusCounts[OrderStatus.DELIVERED] || 0} <span className="text-xs font-normal text-gray-400">/ {todayOrders.length} đơn</span></div>
+                                <div className="text-xl font-bold text-gray-800">{statusCounts[OrderStatus.DELIVERED] || 0} <span className="text-xs font-normal text-gray-400">/ {filteredOverviewOrders.length} đơn</span></div>
                             </div>
                         </div>
 
                         <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
                             <div className="px-4 py-3 border-b border-gray-100 font-bold text-gray-800 bg-gray-50 flex justify-between items-center">
-                                <span>Danh sách đơn hàng (Hôm nay: {todayOrders.length})</span>
+                                <span>Danh sách đơn hàng ({filteredOverviewOrders.length})</span>
                                 <span className={`text-xs font-normal text-gray-500 ${isRefreshing ? 'animate-pulse text-blue-500' : ''}`}>Cập nhật tự động</span>
                             </div>
                             <div className="overflow-x-auto">
@@ -512,20 +631,26 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        {todayOrders.map((order) => {
-                                            const actualCOD = order.codTransaction?.amount !== undefined 
-                                                ? order.codTransaction.amount 
-                                                : ((order as any).codAmount !== undefined && (order as any).codAmount !== "" ? Number((order as any).codAmount) : null);
-                                                
+                                        {filteredOverviewOrders.map((order) => {
+                                            const actualCOD = getOrderActualCOD(order);
+
                                             return (
                                                 <tr key={order.id} onClick={() => setSelectedOrder(order)} className="border-b border-gray-100 last:border-0 hover:bg-blue-50 cursor-pointer transition-colors">
                                                     <td className="px-4 py-3 font-bold text-blue-600 whitespace-nowrap">{order.routeId || '---'}</td>
                                                     <td className="px-4 py-3 text-gray-600"><div className="font-medium whitespace-nowrap">{order.driverName}</div></td>
                                                     <td className="px-4 py-3 font-medium text-gray-800"><div className="line-clamp-1 min-w-[120px]">{order.customerName}</div></td>
                                                     <td className="px-4 py-3 font-mono text-gray-500 whitespace-nowrap">{(order.orderValue || 0).toLocaleString()}</td>
-                                                    <td className="px-4 py-3 font-mono font-bold text-green-600 whitespace-nowrap">{actualCOD !== null ? actualCOD.toLocaleString() : '-'}</td>
+                                                    <td className="px-4 py-3 font-mono font-bold text-green-600 whitespace-nowrap">
+                                                        {actualCOD !== null ? actualCOD.toLocaleString() : '-'}
+                                                        {order.isSettled && <span className="ml-1 text-[9px] bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded border border-emerald-200">Đã nộp</span>}
+                                                    </td>
                                                     <td className="px-4 py-3 text-right whitespace-nowrap">
-                                                        <span className={`px-2 py-1 rounded-full text-[10px] font-bold border whitespace-nowrap ${order.status === OrderStatus.DELIVERED ? 'bg-green-100 text-green-700 border-green-200' : order.status === OrderStatus.DELIVERING ? 'bg-blue-100 text-blue-700 border-blue-200' : 'bg-gray-100 text-gray-600 border-gray-200'}`}>
+                                                        <span className={`px-2 py-1 rounded-full text-[10px] font-bold border whitespace-nowrap ${
+                                                            order.status === OrderStatus.DELIVERED ? 'bg-green-100 text-green-700 border-green-200' :
+                                                            order.status === OrderStatus.DELIVERING ? 'bg-blue-100 text-blue-700 border-blue-200' :
+                                                            order.status === OrderStatus.CANCELED ? 'bg-red-100 text-red-700 border-red-200' :
+                                                            'bg-gray-100 text-gray-600 border-gray-200'
+                                                        }`}>
                                                             {statusLabels[order.status]}
                                                         </span>
                                                     </td>
@@ -549,25 +674,46 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                     <div className="p-4 space-y-4">
                         <div className="bg-blue-600 rounded-2xl p-5 text-white shadow-lg shadow-blue-200 flex items-center justify-between">
                             <div>
-                                <h2 className="text-blue-100 text-sm font-bold uppercase tracking-wider mb-1">Tổng nộp chốt ca (Hôm nay)</h2>
-                                <div className="text-3xl font-extrabold">{totalTodayShiftMoney.toLocaleString()} <span className="text-lg font-normal">đ</span></div>
+                                <h2 className="text-blue-100 text-sm font-bold uppercase tracking-wider mb-1">
+                                    Tổng nộp chốt ca ({shiftFilter === 'TODAY' ? 'Hôm nay' : shiftFilter === 'PENDING' ? 'Chờ duyệt' : 'Tất cả'})
+                                </h2>
+                                <div className="text-3xl font-extrabold">{totalDisplayedShiftMoney.toLocaleString()} <span className="text-lg font-normal">đ</span></div>
                             </div>
                             <div className="bg-white/20 p-3 rounded-full">
                                 <svg className="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
                             </div>
                         </div>
 
-                        <div className="flex justify-between items-center px-1 pt-2">
-                            <h3 className="font-bold text-gray-800">Danh sách chốt ca hôm nay</h3>
+                        <div className="flex flex-wrap justify-between items-center gap-2 px-1 pt-2">
+                            <div className="flex gap-1.5">
+                                <button
+                                    onClick={() => setShiftFilter('TODAY')}
+                                    className={`px-3 py-1.5 rounded-lg text-xs font-bold ${shiftFilter === 'TODAY' ? 'bg-blue-600 text-white' : 'bg-white text-gray-600 border border-gray-200'}`}
+                                >
+                                    Hôm nay
+                                </button>
+                                <button
+                                    onClick={() => setShiftFilter('PENDING')}
+                                    className={`px-3 py-1.5 rounded-lg text-xs font-bold ${shiftFilter === 'PENDING' ? 'bg-orange-500 text-white' : 'bg-white text-gray-600 border border-gray-200'}`}
+                                >
+                                    Chờ duyệt ({pendingReportsCount})
+                                </button>
+                                <button
+                                    onClick={() => setShiftFilter('ALL')}
+                                    className={`px-3 py-1.5 rounded-lg text-xs font-bold ${shiftFilter === 'ALL' ? 'bg-blue-600 text-white' : 'bg-white text-gray-600 border border-gray-200'}`}
+                                >
+                                    Tất cả ({safeShiftReports.length})
+                                </button>
+                            </div>
                             <button onClick={fetchAccountingData} className="text-xs text-blue-600 font-bold bg-blue-50 px-3 py-1.5 rounded-full flex items-center gap-1">
                                 <svg className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
                                 Làm mới
                             </button>
                         </div>
 
-                        {todaysReports.length === 0 ? (
+                        {filteredShiftReports.length === 0 ? (
                             <div className="text-center py-10 bg-white rounded-xl border border-gray-100">
-                                <p className="text-gray-400 font-medium">Chưa có tài xế nào chốt ca hôm nay</p>
+                                <p className="text-gray-400 font-medium">Chưa có báo cáo chốt ca nào trong mục này</p>
                             </div>
                         ) : (
                             <div className="space-y-4">
@@ -581,7 +727,7 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                                     </div>
                                                     {group.driverName}
                                                 </div>
-                                                <div className="text-xs text-gray-500 font-medium ml-10">Tiếp nhận {group.reports.length} bản báo cáo tuyến</div>
+                                                <div className="text-xs text-gray-500 font-medium ml-10">Tiếp nhận {group.reports.length} bản báo cáo</div>
                                             </div>
                                             {group.allConfirmed ? (
                                                 <div className="bg-green-50 text-green-700 font-bold px-3 py-1.5 rounded-lg text-xs border border-green-100 flex items-center gap-1">
@@ -590,19 +736,22 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                                 </div>
                                             ) : (
                                                 <div className="bg-orange-50 text-orange-600 font-bold px-3 py-1.5 rounded-lg text-xs border border-orange-100 animate-pulse">
-                                                    Chờ Kế toán duyệt
+                                                    Chờ Kế toán duyệt ({group.unconfirmedIds.length})
                                                 </div>
                                             )}
                                         </div>
 
                                         <div className="mb-4 space-y-2">
                                             {group.reports.map((r: any, rIdx: number) => {
-                                                if (r.routeBreakdown && Array.isArray(r.routeBreakdown)) {
+                                                if (r.routeBreakdown && Array.isArray(r.routeBreakdown) && r.routeBreakdown.length > 0) {
                                                     return r.routeBreakdown.map((bDown: any, bIdx: number) => (
                                                         <div key={`${rIdx}-${bIdx}`} className="flex justify-between items-center bg-gray-50 px-3 py-2.5 rounded-xl border border-gray-100 shadow-sm">
                                                             <div className="flex items-center gap-2">
-                                                                 <div className="w-1.5 h-4 bg-emerald-500 rounded-full"></div>
-                                                                 <span className="font-bold text-gray-700 text-[13px]">{bDown.routeName || `Báo cáo tuyến ${bIdx + 1}`}</span>
+                                                                <div className="w-1.5 h-4 bg-emerald-500 rounded-full"></div>
+                                                                <div>
+                                                                    <span className="font-bold text-gray-700 text-[13px] block">{bDown.routeName || `Báo cáo tuyến ${bIdx + 1}`}</span>
+                                                                    <span className="text-[10px] text-gray-400">{r.timestamp}</span>
+                                                                </div>
                                                             </div>
                                                             <span className="font-bold text-blue-600">{(Number(bDown.cod) || 0).toLocaleString()}đ</span>
                                                         </div>
@@ -612,8 +761,11 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                                     return (
                                                         <div key={rIdx} className="flex justify-between items-center bg-gray-50 px-3 py-2.5 rounded-xl border border-gray-100 shadow-sm">
                                                             <div className="flex items-center gap-2">
-                                                                 <div className="w-1.5 h-4 bg-blue-500 rounded-full"></div>
-                                                                 <span className="font-bold text-gray-700 text-[13px]">{routeName || `Báo cáo tuyến ${rIdx + 1}`}</span>
+                                                                <div className="w-1.5 h-4 bg-blue-500 rounded-full"></div>
+                                                                <div>
+                                                                    <span className="font-bold text-gray-700 text-[13px] block">{routeName || `Báo cáo tuyến ${rIdx + 1}`}</span>
+                                                                    <span className="text-[10px] text-gray-400">{r.timestamp}</span>
+                                                                </div>
                                                             </div>
                                                             <span className="font-bold text-blue-600">{(Number(r.totalCOD) || 0).toLocaleString()}đ</span>
                                                         </div>
@@ -624,10 +776,10 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
 
                                         <div className="grid grid-cols-2 gap-3 text-sm bg-gray-50 p-4 rounded-xl border border-gray-100 mb-4">
                                             <div className="text-gray-500 font-medium">Tổng thu hộ:</div>
-                                            <div className="text-right font-bold text-gray-800">{(group.totalCOD).toLocaleString()}đ</div>
+                                            <div className="text-right font-bold text-gray-800">{group.totalCOD.toLocaleString()}đ</div>
 
                                             <div className="text-gray-500 font-medium flex items-center gap-1">Phí phát sinh:</div>
-                                            <div className="text-right font-bold text-red-500">-{(group.totalFee).toLocaleString()}đ</div>
+                                            <div className="text-right font-bold text-red-500">-{group.totalFee.toLocaleString()}đ</div>
                                         </div>
 
                                         <div className="flex justify-between items-center mb-4">
@@ -645,7 +797,7 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
 
                                             {!group.allConfirmed && (
                                                 <button
-                                                    onClick={() => handleConfirmReportsByDriver(group.driverName, group.idList)}
+                                                    onClick={() => handleConfirmReportsByDriver(group.driverName, group.unconfirmedIds.length > 0 ? group.unconfirmedIds : group.idList)}
                                                     disabled={confirmingId === group.driverName}
                                                     className={`flex-[1.5] text-white py-3 rounded-xl text-[13px] font-bold transition-all flex items-center justify-center gap-2 shadow-lg
                                                     ${confirmingId === group.driverName ? 'bg-gray-400 cursor-not-allowed shadow-none' : 'bg-gradient-to-r from-emerald-500 to-green-600 hover:from-emerald-600 hover:to-green-700 active:scale-95'}`}
@@ -669,7 +821,6 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                     <div className="p-4 space-y-4">
                         <div className="flex justify-between items-center">
                             <h2 className="font-bold text-gray-800 text-lg">Kê khai khoản chi</h2>
-                            <span className="text-xs text-gray-400 italic"></span>
                         </div>
 
                         <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
@@ -685,7 +836,7 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                         <div className="col-span-6">
                                             <input
                                                 type="text"
-                                                placeholder="VD: Đổ xăng..."
+                                                placeholder="VD: Đổ xăng, phí cầu đường..."
                                                 value={row.note}
                                                 onChange={(e) => handleExpenseChange(index, 'note', e.target.value)}
                                                 className="w-full text-sm p-2 border-b-2 border-transparent hover:border-gray-200 focus:border-blue-500 focus:bg-blue-50/30 rounded outline-none transition-all"
@@ -722,7 +873,6 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                 ))}
                             </div>
 
-                            {/* Dòng tổng cộng */}
                             {(() => {
                                 const totalExpense = expenseRows.reduce((sum, row) => {
                                     return sum + (parseInt(String(row.amount).replace(/\D/g, '')) || 0);
@@ -755,6 +905,40 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                 <><svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4" /></svg> Lưu tổng chi</>
                             )}
                         </button>
+
+                        {/* Danh sách khoản chi đã lưu */}
+                        <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-4 mt-4">
+                            <h3 className="font-bold text-gray-800 mb-3 text-sm">Lịch sử khoản chi ({safeExpensesList.length})</h3>
+                            <div className="space-y-2 max-h-80 overflow-y-auto">
+                                {safeExpensesList.length === 0 ? (
+                                    <p className="text-center text-xs text-gray-400 py-4">Chưa có khoản chi nào</p>
+                                ) : (
+                                    safeExpensesList.map(exp => (
+                                        <div key={exp.id} className="flex justify-between items-center p-3 bg-gray-50 rounded-lg border border-gray-100">
+                                            <div className="flex flex-col">
+                                                <span className="font-bold text-gray-700 text-sm">{exp.note}</span>
+                                                <span className="text-[10px] text-gray-400">{String(exp.timestamp)} - Bởi: {exp.createdBy}</span>
+                                            </div>
+                                            <div className="flex items-center gap-2">
+                                                <span className="font-bold text-red-500 text-sm font-mono">-{Number(exp.amount).toLocaleString()}đ</span>
+                                                {exp.image && (
+                                                    <button onClick={() => { setPreviewImages([exp.image]); setCurrentPreviewIndex(0); }} className="text-blue-500 bg-blue-50 p-1.5 rounded-md hover:bg-blue-100">
+                                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
+                                                    </button>
+                                                )}
+                                                <button
+                                                    onClick={() => handleDeleteExpenseItem(exp.id)}
+                                                    className="text-gray-400 hover:text-red-600 p-1 rounded"
+                                                    title="Xóa khoản chi"
+                                                >
+                                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                                                </button>
+                                            </div>
+                                        </div>
+                                    ))
+                                )}
+                            </div>
+                        </div>
                     </div>
                 )}
 
@@ -769,7 +953,7 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
 
                             <div className="space-y-4 text-base font-medium">
                                 <div className="flex justify-between items-center pb-3 border-b border-gray-50">
-                                    <span className="text-gray-600">Tồn quỹ ngày hôm trước (+)</span>
+                                    <span className="text-gray-600">Tồn quỹ kỳ trước (+)</span>
                                     <span className="font-mono font-bold text-gray-800">{summaryData.previousBalance.toLocaleString()}đ</span>
                                 </div>
                                 <div className="flex justify-between items-center pb-3 border-b border-gray-50">
@@ -789,12 +973,12 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                         </div>
 
                         <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-4">
-                            <h3 className="font-bold text-gray-800 mb-3 text-sm">Khoản chi hôm nay ({safeExpensesList.filter(e => isToday(e.timestamp)).length})</h3>
+                            <h3 className="font-bold text-gray-800 mb-3 text-sm">Khoản chi hôm nay ({safeExpensesList.filter(e => isTodayDate(e.timestamp)).length})</h3>
                             <div className="space-y-2 max-h-60 overflow-y-auto">
-                                {safeExpensesList.filter(e => isToday(e.timestamp)).length === 0 ? (
-                                    <p className="text-center text-xs text-gray-400 py-4">Chưa có khoản chi nào</p>
+                                {safeExpensesList.filter(e => isTodayDate(e.timestamp)).length === 0 ? (
+                                    <p className="text-center text-xs text-gray-400 py-4">Chưa có khoản chi nào hôm nay</p>
                                 ) : (
-                                    safeExpensesList.filter(e => isToday(e.timestamp)).map(exp => (
+                                    safeExpensesList.filter(e => isTodayDate(e.timestamp)).map(exp => (
                                         <div key={exp.id} className="flex justify-between items-center p-3 bg-gray-50 rounded-lg border border-gray-100">
                                             <div className="flex flex-col">
                                                 <span className="font-bold text-gray-700 text-sm">{exp.note}</span>
@@ -814,6 +998,26 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                             </div>
                         </div>
 
+                        {dailySummaries.length > 0 && (
+                            <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-4">
+                                <h3 className="font-bold text-gray-800 mb-3 text-sm">Lịch sử chốt sổ gần đây</h3>
+                                <div className="space-y-2 max-h-60 overflow-y-auto">
+                                    {dailySummaries.slice(0, 10).map((s: any, idx: number) => (
+                                        <div key={s.id || idx} className="flex justify-between items-center p-2.5 bg-gray-50 rounded-lg border border-gray-100 text-xs">
+                                            <div>
+                                                <span className="font-bold text-gray-800 block">Ngày: {s.date}</span>
+                                                <span className="text-gray-400">Thu: +{Number(s.totalThu || 0).toLocaleString()}đ | Chi: -{Number(s.totalChi || 0).toLocaleString()}đ</span>
+                                            </div>
+                                            <div className="text-right">
+                                                <span className="font-extrabold text-blue-600 block">{Number(s.currentBalance || 0).toLocaleString()}đ</span>
+                                                <span className="text-[10px] text-gray-400">{s.accountantName}</span>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
+
                         {summaryMessage && (
                             <div className={`p-3 rounded-xl text-sm font-bold flex items-center justify-center gap-2 
                                 ${summaryMessage.type === 'success' ? 'bg-green-50 text-green-600 border border-green-200' : 'bg-red-50 text-red-600 border border-red-200'}`}>
@@ -821,18 +1025,16 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                             </div>
                         )}
 
-                        <button 
+                        <button
                             onClick={handleSaveSummary}
-                            disabled={isSavingSummary || isAlreadySavedSummary}
+                            disabled={isSavingSummary}
                             className={`w-full py-4 mt-4 rounded-xl text-white font-bold text-lg shadow-lg active:scale-95 transition-all flex items-center justify-center gap-2
-                                ${isSavingSummary || isAlreadySavedSummary ? 'bg-gray-400 cursor-not-allowed' : 'bg-indigo-600 hover:bg-indigo-700'}`}
+                                ${isSavingSummary ? 'bg-gray-400 cursor-not-allowed' : 'bg-indigo-600 hover:bg-indigo-700'}`}
                         >
                             {isSavingSummary ? (
                                 <><div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin"></div> Đang xử lý...</>
-                            ) : isAlreadySavedSummary ? (
-                                <><svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" /></svg> Đã chốt sổ hôm nay</>
                             ) : (
-                                <><svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4" /></svg> Lưu dữ liệu Chốt Sổ</>
+                                <><svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4" /></svg> Lưu / Cập nhật Chốt Sổ Hôm Nay</>
                             )}
                         </button>
                     </div>
@@ -856,7 +1058,8 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                 <div><label className="text-xs font-bold text-gray-400 uppercase">Khách hàng</label><div className="font-bold text-gray-800 text-lg">{selectedOrder.customerName}</div>{selectedOrder.customerPhone && <div className="text-gray-800 font-medium">{selectedOrder.customerPhone}</div>}<div className="text-gray-600">{selectedOrder.address}</div></div>
                                 <div className="flex justify-between border-t border-b border-gray-100 py-4">
                                     <div><label className="text-xs font-bold text-gray-400 uppercase">Giá trị COD</label><div className="font-mono font-bold text-gray-800 text-lg">{(selectedOrder.orderValue || 0).toLocaleString()} đ</div></div>
-                                    <div className="text-right"><label className="text-xs font-bold text-gray-400 uppercase">Số lượng</label><div className="text-gray-800">{selectedOrder.items?.length || 0} món</div></div>
+                                    <div><label className="text-xs font-bold text-gray-400 uppercase">Thực thu</label><div className="font-mono font-bold text-green-600 text-lg">{(getOrderActualCOD(selectedOrder) ?? 0).toLocaleString()} đ</div></div>
+                                    <div className="text-right"><label className="text-xs font-bold text-gray-400 uppercase">Hình thức</label><div className="text-gray-800 font-semibold">{selectedOrder.paymentMethod === 'BANK_TRANSFER' ? 'Chuyển khoản' : 'Tiền mặt'}</div></div>
                                 </div>
                             </div>
 
@@ -884,13 +1087,13 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
             )}
 
             {previewImages.length > 0 && (
-                <div 
-                    className="fixed inset-0 z-[100] flex items-center justify-center bg-black/90 backdrop-blur-md p-4 animate-fade-in" 
+                <div
+                    className="fixed inset-0 z-[100] flex items-center justify-center bg-black/90 backdrop-blur-md p-4 animate-fade-in"
                     onClick={() => setPreviewImages([])}
                 >
                     <div className="relative w-full max-w-2xl h-full flex flex-col items-center justify-center gap-4">
-                        <button 
-                            onClick={(e) => { e.stopPropagation(); setPreviewImages([]); }} 
+                        <button
+                            onClick={(e) => { e.stopPropagation(); setPreviewImages([]); }}
                             className="absolute z-10 top-4 left-4 text-white/70 bg-black/50 p-2 rounded-full hover:bg-black/80 hover:text-white transition-colors border border-white/10 shadow-lg"
                         >
                             <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" /></svg>
@@ -898,7 +1101,7 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
 
                         <div className="relative flex-1 w-full flex items-center justify-center">
                             {previewImages.length > 1 && (
-                                <button 
+                                <button
                                     onClick={(e) => { e.stopPropagation(); setCurrentPreviewIndex(prev => prev > 0 ? prev - 1 : previewImages.length - 1); }}
                                     className="absolute left-2 z-10 bg-black/50 text-white p-3 rounded-full hover:bg-blue-600 transition-colors border border-white/20 shadow-lg backdrop-blur-md"
                                 >
@@ -906,15 +1109,15 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                 </button>
                             )}
 
-                            <img 
-                                src={getDirectDriveUrl(previewImages[currentPreviewIndex])} 
-                                alt={`Preview ${currentPreviewIndex + 1}`} 
-                                className="max-w-full max-h-[80vh] object-contain rounded-xl shadow-2xl ring-1 ring-white/10" 
-                                onClick={(e) => e.stopPropagation()} 
+                            <img
+                                src={getDirectDriveUrl(previewImages[currentPreviewIndex])}
+                                alt={`Preview ${currentPreviewIndex + 1}`}
+                                className="max-w-full max-h-[80vh] object-contain rounded-xl shadow-2xl ring-1 ring-white/10"
+                                onClick={(e) => e.stopPropagation()}
                             />
 
                             {previewImages.length > 1 && (
-                                <button 
+                                <button
                                     onClick={(e) => { e.stopPropagation(); setCurrentPreviewIndex(prev => prev < previewImages.length - 1 ? prev + 1 : 0); }}
                                     className="absolute right-2 z-10 bg-black/50 text-white p-3 rounded-full hover:bg-blue-600 transition-colors border border-white/20 shadow-lg backdrop-blur-md"
                                 >
@@ -926,7 +1129,7 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                         {previewImages.length > 1 && (
                             <div className="flex justify-center gap-2 pb-8" onClick={(e) => e.stopPropagation()}>
                                 {previewImages.map((_, idx) => (
-                                    <button 
+                                    <button
                                         key={idx}
                                         onClick={() => setCurrentPreviewIndex(idx)}
                                         className={`w-2.5 h-2.5 rounded-full transition-all ${idx === currentPreviewIndex ? 'bg-blue-500 scale-125' : 'bg-white/40 hover:bg-white/70'}`}
@@ -934,7 +1137,7 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                 ))}
                             </div>
                         )}
-                        
+
                         {previewImages.length > 1 && (
                             <div className="absolute bottom-8 right-8 text-white/50 font-mono text-sm font-bold tracking-widest bg-black/40 px-3 py-1 rounded-full backdrop-blur">
                                 {currentPreviewIndex + 1} / {previewImages.length}

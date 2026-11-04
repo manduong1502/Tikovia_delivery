@@ -49,8 +49,14 @@ CREATE TABLE IF NOT EXISTS orders (
     driver_name VARCHAR(100),
     pod_image_url TEXT,
     pod_signature TEXT,
+    pod_address TEXT,
+    pod_timestamp BIGINT,
     order_image TEXT,
     route_id VARCHAR(100),
+    payment_method VARCHAR(30) DEFAULT 'CASH', -- 'CASH', 'TRANSFER', 'QR'
+    is_settled BOOLEAN DEFAULT FALSE,
+    shift_report_id VARCHAR(100),
+    cancel_reason TEXT,
     completed_at_formatted VARCHAR(100),
     overtime_string VARCHAR(100),
     sync_google_status VARCHAR(20) DEFAULT 'SYNCED', -- 'PENDING', 'SYNCED', 'FAILED'
@@ -58,11 +64,20 @@ CREATE TABLE IF NOT EXISTS orders (
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- Tự động nâng cấp bảng orders nếu database cũ đã tồn tại
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS pod_address TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS pod_timestamp BIGINT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_method VARCHAR(30) DEFAULT 'CASH';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_settled BOOLEAN DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shift_report_id VARCHAR(100);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancel_reason TEXT;
+
 -- Chỉ mục tối ưu truy vấn
 CREATE INDEX IF NOT EXISTS idx_orders_driver_id ON orders(driver_id);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_orders_route_id ON orders(route_id);
+CREATE INDEX IF NOT EXISTS idx_orders_is_settled ON orders(is_settled);
 
 -- 4. BẢNG DRIVER_LOCATIONS (Định vị Live Tài xế)
 CREATE TABLE IF NOT EXISTS driver_locations (
@@ -87,11 +102,16 @@ CREATE TABLE IF NOT EXISTS shift_reports (
     fee_note TEXT,
     fee_image TEXT,
     shift_images JSONB DEFAULT '[]'::jsonb,
+    order_ids JSONB DEFAULT '[]'::jsonb,
+    route_breakdown JSONB DEFAULT '[]'::jsonb,
     status VARCHAR(30) DEFAULT 'PENDING', -- 'PENDING', 'CONFIRMED'
     confirmed_by VARCHAR(100),
     confirmed_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE shift_reports ADD COLUMN IF NOT EXISTS order_ids JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE shift_reports ADD COLUMN IF NOT EXISTS route_breakdown JSONB DEFAULT '[]'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_shift_reports_created_at ON shift_reports(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_shift_reports_driver_username ON shift_reports(driver_username);
@@ -108,7 +128,31 @@ CREATE TABLE IF NOT EXISTS expenses (
 
 CREATE INDEX IF NOT EXISTS idx_expenses_created_at ON expenses(created_at DESC);
 
--- 7. SEED DỮ LIỆU TÀI KHOẢN THEO GOOGLE SHEET THỰC TẾ
+-- 7. BẢNG DAILY_SUMMARIES (Chốt sổ tồn quỹ cuối ngày của Kế toán)
+CREATE TABLE IF NOT EXISTS daily_summaries (
+    id VARCHAR(100) PRIMARY KEY,
+    report_date VARCHAR(50) UNIQUE NOT NULL,
+    previous_balance NUMERIC(15, 2) DEFAULT 0,
+    total_thu NUMERIC(15, 2) DEFAULT 0,
+    total_chi NUMERIC(15, 2) DEFAULT 0,
+    current_balance NUMERIC(15, 2) DEFAULT 0,
+    accountant_name VARCHAR(100),
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_summaries_created_at ON daily_summaries(created_at DESC);
+
+-- 8. BẢNG GEO_CACHE (Cache tọa độ & địa chỉ giúp tăng tốc và tránh bị Nominatim chặn)
+CREATE TABLE IF NOT EXISTS geo_cache (
+    cache_key VARCHAR(255) PRIMARY KEY,
+    lat DOUBLE PRECISION,
+    lng DOUBLE PRECISION,
+    display_name TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 9. SEED DỮ LIỆU TÀI KHOẢN MẶC ĐỊNH (Không ghi đè mật khẩu nếu tài khoản đã tồn tại)
 INSERT INTO users (id, username, password_hash, full_name, phone, role, status)
 VALUES
     ('admin-1', 'admin', '123', 'Quản Lý Hệ Thống', '0901234567', 'MANAGER', 'ACTIVE'),
@@ -119,11 +163,6 @@ VALUES
     ('U177250488602', 'Nvp', '12345', 'Nguyễn Vĩnh Phú', '0945678901', 'DRIVER', 'ACTIVE'),
     ('U177250491786', 'Ntak', '12345', 'Ngô Tùng Anh Kha', '0956789012', 'DRIVER', 'ACTIVE'),
     ('U177250493663', 'Vtd', '12345', 'Võ Thành Duy', '0967890123', 'DRIVER', 'ACTIVE')
-ON CONFLICT (username) DO UPDATE SET
-    id = EXCLUDED.id,
-    password_hash = EXCLUDED.password_hash,
-    full_name = EXCLUDED.full_name,
-    role = EXCLUDED.role,
-    status = 'ACTIVE',
-    updated_at = NOW();
+ON CONFLICT (username) DO NOTHING;
+
 

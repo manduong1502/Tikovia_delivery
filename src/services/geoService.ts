@@ -1,4 +1,5 @@
 import { GeoLocation } from '../types';
+import { APP_CONFIG, isServerMode } from '../../config';
 
 // Haversine formula to calculate distance in meters
 export const calculateDistance = (
@@ -7,7 +8,7 @@ export const calculateDistance = (
   lat2: number,
   lon2: number
 ): number => {
-  const R = 6371e3; 
+  const R = 6371e3;
   const φ1 = (lat1 * Math.PI) / 180;
   const φ2 = (lat2 * Math.PI) / 180;
   const Δφ = ((lat2 - lat1) * Math.PI) / 180;
@@ -28,16 +29,15 @@ export const getCurrentLocation = (): Promise<GeoLocation> => {
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         clearTimeout(timer);
-        // Đánh dấu đã cấp quyền thành công
         localStorage.setItem('gps_permission_granted', 'true');
         resolve({
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
           accuracy: pos.coords.accuracy || 0,
-          timestamp: pos.timestamp || Date.now(),
+          timestamp: pos.timestamp || Date.now()
         });
       },
-      (err) => {
+      () => {
         clearTimeout(timer);
         localStorage.removeItem('gps_permission_granted');
         reject(new Error('Người dùng từ chối cấp quyền thông qua trình duyệt hoặc thiết bị tắt GPS.'));
@@ -48,68 +48,108 @@ export const getCurrentLocation = (): Promise<GeoLocation> => {
 };
 
 export const getRoadRoute = async (
-    start: { lat: number; lng: number }, 
-    end: { lat: number; lng: number }
+  start: { lat: number; lng: number },
+  end: { lat: number; lng: number }
 ): Promise<{ distance: number; geometry: any } | null> => {
-    try {
-        const url = `https://router.project-osrm.org/route/v1/driving/${start.lng},${start.lat};${end.lng},${end.lat}?overview=full&geometries=geojson`;
-        const response = await fetch(url);
-        const data = await response.json();
-        if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
-            return {
-                distance: data.routes[0].distance,
-                geometry: data.routes[0].geometry
-            };
-        }
-        return null;
-    } catch (error) {
-        return null;
+  try {
+    const url = `https://router.project-osrm.org/route/v1/driving/${start.lng},${start.lat};${end.lng},${end.lat}?overview=full&geometries=geojson`;
+    const response = await fetch(url);
+    const data = await response.json();
+    if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
+      return {
+        distance: data.routes[0].distance,
+        geometry: data.routes[0].geometry
+      };
     }
+    return null;
+  } catch {
+    return null;
+  }
 };
+
+const memoryReverseCache = new Map<string, string>();
 
 export const getAddressFromCoordinates = async (lat: number, lng: number): Promise<string> => {
-    if (lat === 0 && lng === 0) return "Tọa độ không hợp lệ";
-    
+  if (lat === 0 && lng === 0) return 'Tọa độ không hợp lệ';
+
+  const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+  if (memoryReverseCache.has(cacheKey)) {
+    return memoryReverseCache.get(cacheKey)!;
+  }
+
+  // 1. Ưu tiên gọi qua Backend Proxy có Cache PostgreSQL
+  if (isServerMode()) {
     try {
-        const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=18&addressdetails=1`;
-        
-        const response = await fetch(url, {
-            headers: {
-                'Accept-Language': 'vi-VN',
-                'User-Agent': 'SmartLogisticsPro/1.0'
-            }
-        });
-
-        if (!response.ok) throw new Error("Map API error");
-        
-        const data = await response.json();
-        
+      const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/geo/reverse?lat=${lat}&lng=${lng}`);
+      if (res.ok) {
+        const data = await res.json();
         if (data && data.display_name) {
-            return data.display_name;
+          memoryReverseCache.set(cacheKey, data.display_name);
+          return data.display_name;
         }
-        return `Tọa độ: ${lat.toFixed(6)}, ${lng.toFixed(6)}`;
-    } catch (error) {
-        console.error("Reverse geocoding error:", error);
-        return `Tọa độ: ${lat.toFixed(6)}, ${lng.toFixed(6)}`; 
+      }
+    } catch {
+      // Fallback sang gọi trực tiếp
     }
-};
+  }
 
-// Thêm mới: Geocode address to lat/lng using Nominatim (OpenStreetMap)
-export const geocodeAddress = async (address: string): Promise<{ lat: number; lng: number }> => {
   try {
-    const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(address)}&limit=1&addressdetails=1`;
-    
+    const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=18&addressdetails=1`;
     const response = await fetch(url, {
       headers: {
         'Accept-Language': 'vi-VN',
-        'User-Agent': 'SmartLogisticsPro/1.0'
+        'User-Agent': 'SmartLogisticsPro/2.0'
       }
     });
 
-    if (!response.ok) throw new Error("Geocode API error");
-    
+    if (!response.ok) throw new Error('Map API error');
+
     const data = await response.json();
-    
+    if (data && data.display_name) {
+      memoryReverseCache.set(cacheKey, data.display_name);
+      return data.display_name;
+    }
+    return `Tọa độ: ${lat.toFixed(6)}, ${lng.toFixed(6)}`;
+  } catch (error) {
+    console.error('Reverse geocoding error:', error);
+    return `Tọa độ: ${lat.toFixed(6)}, ${lng.toFixed(6)}`;
+  }
+};
+
+export const searchAddressSuggestions = async (query: string): Promise<any[]> => {
+  if (!query || query.trim().length < 2) return [];
+
+  if (isServerMode()) {
+    try {
+      const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/geo/search?q=${encodeURIComponent(query.trim())}`);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data) && data.length > 0) return data;
+      }
+    } catch {}
+  }
+
+  try {
+    const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(
+      query.trim()
+    )}&countrycodes=vn&limit=5&addressdetails=1`;
+    const response = await fetch(url, {
+      headers: {
+        'Accept-Language': 'vi-VN',
+        'User-Agent': 'SmartLogisticsPro/2.0'
+      }
+    });
+    if (!response.ok) return [];
+    const data = await response.json();
+    return Array.isArray(data) ? data : [];
+  } catch {
+    return [];
+  }
+};
+
+export const geocodeAddress = async (address: string): Promise<{ lat: number; lng: number }> => {
+  try {
+    const data = await searchAddressSuggestions(address);
     if (data && data.length > 0) {
       return {
         lat: parseFloat(data[0].lat),
@@ -118,8 +158,8 @@ export const geocodeAddress = async (address: string): Promise<{ lat: number; ln
     }
     throw new Error('No results found');
   } catch (error) {
-    console.error("Geocoding error:", error);
-    // Fallback to a default location (e.g., Da Nang)
-    return { lat: 16.047079, lng: 108.206230 };
+    console.error('Geocoding error:', error);
+    // Fallback về trung tâm Đà Nẵng
+    return { lat: 16.047079, lng: 108.20623 };
   }
 };
