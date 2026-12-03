@@ -127,6 +127,24 @@ export const logout = (): Promise<void> => {
   });
 };
 
+export const verifyActiveSession = async (): Promise<{ active: boolean; reason?: string }> => {
+  const user = getCurrentUser();
+  if (!user || !user.token || !isServerMode()) return { active: true };
+  try {
+    const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/auth/me`, {
+      headers: getAuthHeaders()
+    });
+    if (res.status === 403 || res.status === 401) {
+      const data = await res.json().catch(() => ({}));
+      return { active: false, reason: data.error || 'Phiên đăng nhập đã hết hiệu lực hoặc tài khoản bị khóa.' };
+    }
+    return { active: true };
+  } catch {
+    // Mất mạng tạm thời thì không tự đăng xuất tài xế đang đi đường
+    return { active: true };
+  }
+};
+
 // 2. QUẢN LÝ TÀI XẾ & NHÂN VIÊN
 export const getAllDrivers = async (includeInactive = false): Promise<User[]> => {
   if (isServerMode()) {
@@ -183,8 +201,14 @@ export const createDriver = async (
       });
       if (res.ok) {
         return await res.json();
+      } else if (res.status === 400 || res.status === 409) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.error || 'Tên đăng nhập đã tồn tại hoặc không hợp lệ');
       }
-    } catch (e) {
+    } catch (e: any) {
+      if (e.message && e.message.includes('tồn tại')) {
+        throw e;
+      }
       console.warn('Backend createDriver error, falling back:', e);
     }
   }
@@ -365,18 +389,23 @@ export const getDailySummaries = async () => {
 
 export const saveDailySummary = async (data: {
   reportDate?: string;
+  date?: string;
   previousBalance: number;
   totalThu: number;
   totalChi: number;
   currentBalance: number;
   accountantName: string;
 }) => {
+  const normalizedData = {
+    ...data,
+    reportDate: data.reportDate || data.date
+  };
   if (isServerMode()) {
     try {
       const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/summaries`, {
         method: 'POST',
         headers: getAuthHeaders(),
-        body: JSON.stringify(data)
+        body: JSON.stringify(normalizedData)
       });
       if (res.ok) {
         return await res.json();

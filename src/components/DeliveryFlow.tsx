@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Order, OrderStatus, GeoLocation, PaymentMethod, ProofOfDelivery, UserRole, parseFlexibleDate } from '../types';
 import { calculateDistance, getCurrentLocation } from '../services/geoService';
 import { sendDriverLocation, removeDriverLocation } from '../services/trackingService';
-import { updateOrder } from '../services/mockDb';
+import { updateOrder, claimOrderByDriver } from '../services/mockDb';
 import { getCurrentUser } from '../services/authService';
 import CameraCapture from './CameraCapture';
 import MapTracker from './MapTracker';
@@ -196,18 +196,22 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
   }, [order.status, order.location, order.driverId, order.driverName, order.id]);
 
   const handleClaimOrder = async () => {
+    setIsProcessing(true);
     try {
-      const updatedOrder: Order = {
-        ...order,
-        driverId: currentUser?.id || 'driver-1',
-        driverName: currentUser?.fullName || 'Tài xế',
-        status: OrderStatus.ASSIGNED
-      };
-      onOrderUpdate(updatedOrder);
-      updateOrder(updatedOrder).catch((err) => console.error('Lỗi đồng bộ nhận đơn:', err));
-    } catch (error) {
+      const claimed = await claimOrderByDriver(
+        order.id,
+        currentUser?.id || 'driver-1',
+        currentUser?.fullName || 'Tài xế'
+      );
+      onOrderUpdate(claimed);
+    } catch (error: any) {
       console.error('Lỗi khi nhận đơn:', error);
-      alert('Không thể nhận đơn hàng này. Vui lòng thử lại!');
+      alert(error.message || 'Không thể nhận đơn hàng này. Vui lòng thử lại!');
+      if (error.status === 409) {
+        onBack();
+      }
+    } finally {
+      setIsProcessing(false);
     }
   };
 
@@ -350,6 +354,7 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
       status: OrderStatus.DELIVERED,
       codAmount: collected,
       paymentMethod,
+      cancelReason: '',
       codTransaction: {
         amount: collected,
         method: paymentMethod,
@@ -475,11 +480,11 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
   if (hasLocationPermission === false) {
     return (
       <div className="flex flex-col h-full bg-white relative">
-        <div className="bg-white pt-9 p-4 shadow-sm flex items-center justify-between sticky top-0 z-10 border-b border-gray-100 flex-none">
-          <button onClick={onBack} className="text-gray-500 font-medium px-4 py-2 bg-gray-100 rounded-full">
+        <div className="bg-white safe-top-header px-4 pb-3.5 flex items-center justify-between sticky top-0 z-10 border-b border-slate-200/80 flex-none">
+          <button onClick={onBack} className="text-slate-700 text-sm font-semibold px-4 py-1.5 bg-slate-100 rounded-full">
             Đóng
           </button>
-          <h1 className="font-bold text-gray-800">{order.id}</h1>
+          <h1 className="font-mono font-semibold text-sm text-slate-800">{order.id}</h1>
           <div className="w-8"></div>
         </div>
         <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
@@ -542,14 +547,14 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
   return (
     <div className="flex flex-col h-full bg-gray-50 relative">
       {/* Header */}
-      <div className="bg-white pt-9 p-4 shadow-sm flex items-center justify-between sticky top-0 z-10 border-b border-gray-100">
+      <div className="bg-white safe-top-header px-4 pb-3.5 flex items-center justify-between sticky top-0 z-10 border-b border-slate-200/80">
         <button
           onClick={onBack}
-          className="px-4 py-2 bg-blue-600 text-white font-bold text-sm rounded-full active:scale-95 transition-transform"
+          className="px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-sm rounded-full transition-colors"
         >
           Quay lại
         </button>
-        <h1 className="font-bold text-gray-800 text-sm font-mono">{order.id}</h1>
+        <h1 className="font-semibold text-slate-800 text-xs font-mono">{order.id}</h1>
         <div className="flex items-center gap-1.5">
           {order.status !== OrderStatus.DELIVERED && order.status !== OrderStatus.CANCELED && (
             <button
@@ -994,10 +999,10 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
       {showIssueModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
           <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-5 space-y-4">
-            <div className="flex justify-between items-center border-b border-gray-100 pb-3">
-              <h3 className="font-bold text-gray-800 text-base">Báo sự cố giao hàng</h3>
-              <button onClick={() => setShowIssueModal(false)} className="text-gray-400 hover:text-gray-600">
-                ✕
+            <div className="flex justify-between items-center border-b border-slate-100 pb-3">
+              <h3 className="font-bold text-slate-900 text-base">Báo sự cố giao hàng</h3>
+              <button onClick={() => setShowIssueModal(false)} className="p-1 text-slate-400 hover:text-slate-700 rounded-lg" aria-label="Đóng">
+                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
               </button>
             </div>
 

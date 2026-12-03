@@ -1,3 +1,69 @@
+/* Typography & Browser Surface Foundations */
+html,
+body {
+  font-family: 'Be Vietnam Pro', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  color: #0f172a;
+  background-color: #f8fafc;
+  line-height: 1.5;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background-color: #dbeafe;
+  color: #1e3a8a;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  text-wrap: balance;
+  letter-spacing: -0.015em;
+}
+
+p {
+  text-wrap: pretty;
+}
+
+/* Tabular numerals so currency, phone numbers and KPIs align vertically without falling back to Consolas */
+.tabular-nums,
+.font-mono {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Adaptive safe-area header padding (compact on desktop/web tabs, respects notch on iOS PWA) */
+.safe-top-header {
+  padding-top: max(0.875rem, env(safe-area-inset-top));
+}
+
+.pb-safe {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+/* Clean thin scrollbars on desktop tables and modals */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: #cbd5e1;
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: #94a3b8;
+}
+
 .page {
   padding: 16px 16px 96px 16px;
 }
@@ -5,7 +71,7 @@
 .section-container {
   padding: 16px;
   background: #ffffff;
-  border-radius: 8px;
+  border-radius: 12px;
   margin-bottom: 24px;
 }
 
@@ -15,9 +81,10 @@
 
 /* Leaflet map styles */
 .leaflet-container {
-  background-color: #f3f4f6 !important;
+  background-color: #f1f5f9 !important;
   width: 100% !important;
   height: 100% !important;
+  font-family: 'Be Vietnam Pro', system-ui, sans-serif !important;
 }
 
 .driver-icon {

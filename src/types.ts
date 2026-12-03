@@ -104,7 +104,7 @@ export const parseFlexibleDate = (dateInput: any, fallbackOrderId?: string): Dat
   } else if (dateInput) {
     const dateString = String(dateInput).trim();
     if (dateString.includes('/')) {
-      const parts = dateString.split(/[ /:]+/);
+      const parts = dateString.split(/[ ,/:]+/);
       if (parts.length >= 6) {
         const p5 = parseInt(parts[5], 10);
         const p2 = parseInt(parts[2], 10);
@@ -196,12 +196,26 @@ export const isOrderActiveOrToday = (order: Order): boolean => {
  * Lấy số tiền COD thực thu của đơn hàng một cách nhất quán giữa Local và Server
  */
 export const getOrderActualCOD = (order: Order): number | null => {
+  if (order.status !== OrderStatus.DELIVERED) {
+    return null;
+  }
   if (order.codTransaction?.amount !== undefined && order.codTransaction?.amount !== null) {
     return Number(order.codTransaction.amount);
   }
   const rawCod = order.codAmount ?? (order as any).cod_amount;
-  if (order.status === OrderStatus.DELIVERED && rawCod !== undefined && rawCod !== null && rawCod !== '') {
+  if (rawCod !== undefined && rawCod !== null && rawCod !== '') {
     return Number(rawCod);
   }
   return null;
+};
+
+/**
+ * Chuẩn hóa tên hiển thị hình thức thanh toán
+ */
+export const formatPaymentMethod = (method?: string | null): string => {
+  if (!method) return 'Tiền mặt';
+  const upper = String(method).toUpperCase().trim();
+  if (upper === 'TRANSFER' || upper === 'BANK_TRANSFER') return 'Chuyển khoản';
+  if (upper === 'QR' || upper === 'VIETQR') return 'Mã QR';
+  return 'Tiền mặt';
 };

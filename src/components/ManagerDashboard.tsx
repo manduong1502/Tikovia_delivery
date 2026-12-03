@@ -4,14 +4,16 @@ import 'leaflet/dist/leaflet.css';
 import {
   Order,
   OrderStatus,
+  PaymentMethod,
   User,
   UserRole,
   Customer,
   isTodayDate,
   parseFlexibleDate,
-  getOrderActualCOD
+  getOrderActualCOD,
+  formatPaymentMethod
 } from '../types';
-import { createDriver, getAllDrivers, updateUser, deleteUser, getCurrentUser } from '../services/authService';
+import { createDriver, getAllUsers, updateUser, deleteUser, getCurrentUser } from '../services/authService';
 import {
   getOrders,
   getCustomers,
@@ -93,6 +95,9 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
   const [editCustomerPhone, setEditCustomerPhone] = useState('');
   const [editAddress, setEditAddress] = useState('');
   const [editOrderValue, setEditOrderValue] = useState('');
+  const [editCodAmount, setEditCodAmount] = useState('');
+  const [editPaymentMethod, setEditPaymentMethod] = useState<string>(PaymentMethod.CASH);
+  const [editItems, setEditItems] = useState('');
   const [editRouteId, setEditRouteId] = useState('');
   const [editNote, setEditNote] = useState('');
   const [editStatus, setEditStatus] = useState<OrderStatus>(OrderStatus.ASSIGNED);
@@ -101,8 +106,9 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
   // Live Drivers (Firebase + PG fallback)
   const [liveDrivers, setLiveDrivers] = useState<any[]>([]);
 
-  // Driver Management State
-  const [drivers, setDrivers] = useState<User[]>([]);
+  // Staff & Driver Management State
+  const [staffList, setStaffList] = useState<User[]>([]);
+  const drivers = useMemo(() => staffList.filter((u) => u.role === UserRole.DRIVER), [staffList]);
   const [newDriverName, setNewDriverName] = useState('');
   const [newDriverUsername, setNewDriverUsername] = useState('');
   const [newDriverPassword, setNewDriverPassword] = useState('');
@@ -145,13 +151,13 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
   const fetchLatestData = async () => {
     setIsRefreshing(true);
     try {
-      const [latestOrders, latestDrivers, latestCustomers] = await Promise.all([
+      const [latestOrders, latestStaff, latestCustomers] = await Promise.all([
         getOrders(),
-        getAllDrivers(true),
+        getAllUsers(),
         getCustomers()
       ]);
       setOrders(latestOrders);
-      setDrivers(latestDrivers);
+      setStaffList(latestStaff);
       setCustomers(latestCustomers);
     } catch (e) {
       console.error('Refresh error:', e);
@@ -170,7 +176,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
   }, [initialOrders]);
 
   useEffect(() => {
-    getAllDrivers(true).then(setDrivers).catch(console.error);
+    getAllUsers().then(setStaffList).catch(console.error);
     getCustomers().then(setCustomers).catch(console.error);
   }, []);
 
@@ -277,6 +283,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
       'Hàng hóa',
       'Giá trị đơn (VND)',
       'Thực thu COD (VND)',
+      'Hình thức TT',
       'Trạng thái',
       'Đối soát ca',
       'Giờ hoàn thành',
@@ -303,6 +310,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
         (o.items || []).join(', '),
         o.orderValue || 0,
         actualCOD !== null ? actualCOD : '',
+        formatPaymentMethod(o.paymentMethod || o.codTransaction?.method),
         statusLabels[o.status] || o.status,
         o.isSettled ? 'Đã nộp' : 'Chưa nộp',
         o.completedAtFormatted || '',
@@ -339,7 +347,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
         phone: newDriverPhone,
         role: newDriverRole
       });
-      setDrivers((prev) => [...prev.filter((d) => d.id !== newDriver.id), newDriver]);
+      setStaffList((prev) => [...prev.filter((d) => d.id !== newDriver.id), newDriver]);
       setCreateDriverSuccess('Tạo tài khoản thành công!');
       setNewDriverName('');
       setNewDriverUsername('');
@@ -351,10 +359,14 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
   };
 
   const handleToggleDriverStatus = async (driver: User) => {
+    if (driver.id === 'admin-1' || driver.id === currentUser?.id) {
+      alert('Không thể tự khóa tài khoản Quản trị đang đăng nhập!');
+      return;
+    }
     const nextStatus = driver.status === 'INACTIVE' ? 'ACTIVE' : 'INACTIVE';
     try {
       const updated = await updateUser(driver.id, { status: nextStatus });
-      setDrivers((prev) => prev.map((d) => (d.id === driver.id ? { ...d, ...updated } : d)));
+      setStaffList((prev) => prev.map((d) => (d.id === driver.id ? { ...d, ...updated } : d)));
     } catch (err: any) {
       alert(err.message || 'Lỗi cập nhật trạng thái');
     }
@@ -373,10 +385,14 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
   };
 
   const handleDeleteDriver = async (driver: User) => {
+    if (driver.id === 'admin-1' || driver.id === currentUser?.id) {
+      alert('Không thể xóa tài khoản Quản trị đang đăng nhập!');
+      return;
+    }
     if (!window.confirm(`Xóa tài khoản nhân viên ${driver.fullName} (@${driver.username})?`)) return;
     try {
       await deleteUser(driver.id);
-      setDrivers((prev) => prev.filter((d) => d.id !== driver.id));
+      setStaffList((prev) => prev.filter((d) => d.id !== driver.id));
     } catch (err: any) {
       alert(err.message || 'Không thể xóa tài khoản');
     }
@@ -484,6 +500,10 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
     setEditCustomerPhone(order.customerPhone || '');
     setEditAddress(order.address || '');
     setEditOrderValue(String(order.orderValue || 0));
+    const currentActualCod = getOrderActualCOD(order);
+    setEditCodAmount(String(currentActualCod !== null ? currentActualCod : order.orderValue || 0));
+    setEditPaymentMethod(String(order.paymentMethod || order.codTransaction?.method || PaymentMethod.CASH));
+    setEditItems((order.items || []).join(', '));
     setEditRouteId(order.routeId || '');
     setEditNote(order.note || '');
     setEditStatus(order.status);
@@ -509,11 +529,18 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
     setIsSavingOrderEdit(true);
     try {
       const parsedVal = parseInt(String(editOrderValue).replace(/\D/g, ''), 10) || 0;
+      const parsedCod =
+        editStatus === OrderStatus.DELIVERED
+          ? parseInt(String(editCodAmount).replace(/\D/g, ''), 10) || 0
+          : parsedVal;
       const updated = await updateOrderDetails(selectedOrder.id, {
         customerName: editCustomerName,
         customerPhone: editCustomerPhone,
         address: editAddress,
         orderValue: parsedVal,
+        codAmount: parsedCod,
+        paymentMethod: editPaymentMethod,
+        itemsString: editItems,
         routeId: editRouteId,
         note: editNote,
         status: editStatus
@@ -668,7 +695,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
   });
 
   return (
-    <div className="flex flex-col h-full bg-gray-50 relative">
+    <div className="flex flex-col h-full bg-slate-50 relative">
       {showKiotVietModal && (
         <KiotVietSyncModal
           onClose={() => setShowKiotVietModal(false)}
@@ -677,78 +704,82 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
       )}
 
       {/* Header */}
-      <div className="bg-white pt-9 p-4 shadow-sm flex flex-wrap items-center justify-between gap-2 sticky top-0 z-10 border-b border-gray-100">
-        <div>
-          <h1 className="font-bold text-gray-800 text-lg leading-tight">Quản trị Điều phối</h1>
-          <span className="text-[11px] text-gray-400 font-medium">
-            {isRefreshing ? 'Đang đồng bộ...' : `Tổng: ${orders.length} đơn trong hệ thống`}
-          </span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <button
-            onClick={() => setShowCreateOrder(true)}
-            className="bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs px-3 py-2 rounded-full shadow-sm transition-all active:scale-95"
-          >
-            + Tạo đơn
-          </button>
-          <button
-            onClick={() => setShowKiotVietModal(true)}
-            className="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold text-xs px-2.5 py-2 rounded-full transition-all"
-            title="Đồng bộ KiotViet"
-          >
-            KiotViet
-          </button>
-          <button
-            onClick={onBack}
-            className="text-red-500 font-bold text-xs flex items-center gap-1 bg-red-50 px-3 py-2 rounded-full transition-colors border border-red-100"
-          >
-            Thoát
-          </button>
+      <div className="bg-white safe-top-header px-4 pb-3.5 sticky top-0 z-10 border-b border-slate-200/80 flex-none">
+        <div className="max-w-6xl mx-auto w-full flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h1 className="font-bold text-slate-900 text-lg leading-tight">Quản trị Điều phối</h1>
+            <span className="text-xs text-slate-500 font-medium tabular-nums">
+              {isRefreshing ? 'Đang đồng bộ...' : `Tổng: ${orders.length} đơn trong hệ thống`}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setShowCreateOrder(true)}
+              className="bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs px-3.5 py-2 rounded-full shadow-sm transition-colors active:scale-95"
+            >
+              + Tạo đơn
+            </button>
+            <button
+              onClick={() => setShowKiotVietModal(true)}
+              className="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-semibold text-xs px-3 py-2 rounded-full transition-colors"
+              title="Đồng bộ KiotViet"
+            >
+              KiotViet
+            </button>
+            <button
+              onClick={onBack}
+              className="text-red-600 font-semibold text-xs flex items-center gap-1 bg-red-50 hover:bg-red-100 px-3.5 py-2 rounded-full transition-colors border border-red-200/60"
+            >
+              Thoát
+            </button>
+          </div>
         </div>
       </div>
 
       {/* Tabs */}
-      <div className="flex bg-white border-b border-gray-200 overflow-x-auto no-scrollbar flex-none">
-        <button
-          onClick={() => setActiveTab('OVERVIEW')}
-          className={`flex-1 min-w-[90px] py-3 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap ${
-            activeTab === 'OVERVIEW' ? 'border-blue-600 text-blue-600' : 'border-transparent text-gray-500'
-          }`}
-        >
-          Điều phối ({filteredOrders.length})
-        </button>
-        <button
-          onClick={() => setActiveTab('MAP')}
-          className={`flex-1 min-w-[90px] py-3 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap ${
-            activeTab === 'MAP' ? 'border-blue-600 text-blue-600' : 'border-transparent text-gray-500'
-          }`}
-        >
-          Bản đồ Live
-        </button>
-        <button
-          onClick={() => setActiveTab('DRIVERS')}
-          className={`flex-1 min-w-[90px] py-3 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap ${
-            activeTab === 'DRIVERS' ? 'border-blue-600 text-blue-600' : 'border-transparent text-gray-500'
-          }`}
-        >
-          Nhân sự ({drivers.length})
-        </button>
-        <button
-          onClick={() => setActiveTab('CUSTOMERS')}
-          className={`flex-1 min-w-[90px] py-3 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap ${
-            activeTab === 'CUSTOMERS' ? 'border-blue-600 text-blue-600' : 'border-transparent text-gray-500'
-          }`}
-        >
-          Khách hàng ({customers.length})
-        </button>
+      <div className="bg-white border-b border-slate-200/80 flex-none">
+        <div className="max-w-6xl mx-auto w-full flex overflow-x-auto no-scrollbar px-2">
+          <button
+            onClick={() => setActiveTab('OVERVIEW')}
+            className={`px-3 sm:px-4 py-3 text-xs sm:text-sm font-semibold border-b-2 whitespace-nowrap transition-colors tabular-nums ${
+              activeTab === 'OVERVIEW' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            Điều phối ({filteredOrders.length})
+          </button>
+          <button
+            onClick={() => setActiveTab('MAP')}
+            className={`px-3 sm:px-4 py-3 text-xs sm:text-sm font-semibold border-b-2 whitespace-nowrap transition-colors ${
+              activeTab === 'MAP' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            Bản đồ Live
+          </button>
+          <button
+            onClick={() => setActiveTab('DRIVERS')}
+            className={`px-3 sm:px-4 py-3 text-xs sm:text-sm font-semibold border-b-2 whitespace-nowrap transition-colors tabular-nums ${
+              activeTab === 'DRIVERS' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            Nhân sự ({staffList.length})
+          </button>
+          <button
+            onClick={() => setActiveTab('CUSTOMERS')}
+            className={`px-3 sm:px-4 py-3 text-xs sm:text-sm font-semibold border-b-2 whitespace-nowrap transition-colors tabular-nums ${
+              activeTab === 'CUSTOMERS' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            Khách hàng ({customers.length})
+          </button>
+        </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto bg-gray-50 relative">
+      <div className="flex-1 overflow-y-auto bg-slate-50 relative">
         {activeTab === 'OVERVIEW' && (
-          <div className="p-4 space-y-4 pb-16">
+          <div className="max-w-6xl mx-auto w-full p-4 space-y-4 pb-16">
             {/* Bộ lọc thời gian & Tìm kiếm */}
-            <div className="bg-white p-3.5 rounded-xl border border-gray-100 shadow-sm space-y-3">
-              <div className="flex items-center justify-between gap-1.5 overflow-x-auto no-scrollbar">
+            <div className="bg-white p-3.5 rounded-xl border border-slate-200/80 space-y-3">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {(
                   [
                     ['TODAY', 'Hôm nay & Đơn tồn'],
@@ -760,10 +791,10 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                   <button
                     key={mode}
                     onClick={() => setDateFilter(mode)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-all ${
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
                       dateFilter === mode
-                        ? 'bg-blue-600 text-white shadow-sm'
-                        : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                     }`}
                   >
                     {label}
@@ -771,24 +802,25 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                 ))}
                 <button
                   onClick={handleExportCSV}
-                  className="ml-auto px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap hover:bg-emerald-100"
+                  className="ml-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap hover:bg-emerald-100 transition-colors"
                 >
-                  ⬇ Xuất Excel
+                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>
+                  Xuất Excel
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Tìm tên KH, SĐT, mã đơn, tuyến..."
-                  className="w-full px-3 py-2 text-xs border border-gray-200 rounded-lg outline-none focus:ring-2 focus:ring-blue-500"
+                  className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 bg-slate-50 focus:bg-white transition-colors"
                 />
                 <select
                   value={driverFilter}
                   onChange={(e) => setDriverFilter(e.target.value)}
-                  className="w-full px-3 py-2 text-xs border border-gray-200 rounded-lg outline-none bg-white font-medium text-gray-700"
+                  className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg outline-none bg-white font-medium text-slate-700 focus:border-blue-600"
                 >
                   <option value="ALL">Tất cả Tài xế</option>
                   <option value="UNASSIGNED">Chưa gán tài xế</option>
@@ -801,7 +833,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                 <select
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value)}
-                  className="w-full px-3 py-2 text-xs border border-gray-200 rounded-lg outline-none bg-white font-medium text-gray-700"
+                  className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg outline-none bg-white font-medium text-slate-700 focus:border-blue-600"
                 >
                   <option value="ALL">Tất cả Trạng thái</option>
                   {Object.entries(statusLabels).map(([st, label]) => (
@@ -814,58 +846,58 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
             </div>
 
             {/* KPI Cards */}
-            <div className="grid grid-cols-2 gap-3">
-              <div className="bg-white p-4 rounded-xl border border-gray-100 shadow-sm">
-                <div className="text-gray-400 text-[11px] uppercase font-bold mb-1">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 tabular-nums">
+              <div className="bg-white p-4 rounded-xl border border-slate-200/80">
+                <div className="text-slate-500 text-xs font-medium mb-1">
                   Doanh thu đã thu (COD)
                 </div>
-                <div className="text-xl font-bold text-green-600">{totalRevenue.toLocaleString()} đ</div>
+                <div className="text-xl font-bold text-emerald-600">{totalRevenue.toLocaleString()} đ</div>
               </div>
-              <div className="bg-white p-4 rounded-xl border border-gray-100 shadow-sm">
-                <div className="text-gray-400 text-[11px] uppercase font-bold mb-1">
+              <div className="bg-white p-4 rounded-xl border border-slate-200/80">
+                <div className="text-slate-500 text-xs font-medium mb-1">
                   COD đang giao / chờ thu
                 </div>
                 <div className="text-xl font-bold text-blue-600">{pendingRevenue.toLocaleString()} đ</div>
               </div>
-              <div className="bg-white p-4 rounded-xl border border-gray-100 shadow-sm">
-                <div className="text-gray-400 text-[11px] uppercase font-bold mb-1">
+              <div className="bg-white p-4 rounded-xl border border-slate-200/80">
+                <div className="text-slate-500 text-xs font-medium mb-1">
                   Tài xế đang chạy
                 </div>
-                <div className="text-xl font-bold text-gray-800">{activeDriversCount}</div>
+                <div className="text-xl font-bold text-slate-900">{activeDriversCount}</div>
               </div>
-              <div className="bg-white p-4 rounded-xl border border-gray-100 shadow-sm">
-                <div className="text-gray-400 text-[11px] uppercase font-bold mb-1">Tiến độ đơn</div>
-                <div className="text-xl font-bold text-gray-800">
+              <div className="bg-white p-4 rounded-xl border border-slate-200/80">
+                <div className="text-slate-500 text-xs font-medium mb-1">Tiến độ đơn</div>
+                <div className="text-xl font-bold text-slate-900">
                   {statusCounts[OrderStatus.DELIVERED] || 0}{' '}
-                  <span className="text-xs font-normal text-gray-400">/ {filteredOrders.length} đơn</span>
+                  <span className="text-xs font-normal text-slate-500">/ {filteredOrders.length} đơn</span>
                 </div>
               </div>
             </div>
 
             {/* Bảng danh sách đơn hàng */}
-            <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
-              <div className="px-4 py-3 border-b border-gray-100 font-bold text-gray-800 bg-gray-50 flex justify-between items-center">
-                <span className="text-xs sm:text-sm">Danh sách đơn hàng ({filteredOrders.length})</span>
+            <div className="bg-white rounded-xl border border-slate-200/80 overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200/80 font-semibold text-slate-800 bg-slate-50/70 flex justify-between items-center">
+                <span className="text-sm tabular-nums">Danh sách đơn hàng ({filteredOrders.length})</span>
                 <button
                   onClick={fetchLatestData}
-                  className="text-xs font-bold text-blue-600 hover:underline"
+                  className="text-xs font-semibold text-blue-600 hover:text-blue-700"
                 >
                   Làm mới
                 </button>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-sm text-left">
-                  <thead className="text-xs text-gray-500 uppercase bg-gray-50">
+                  <thead className="text-xs font-semibold text-slate-500 bg-slate-50 border-b border-slate-200/70">
                     <tr>
-                      <th className="px-3 py-3">Tuyến</th>
-                      <th className="px-3 py-3">Tài xế</th>
-                      <th className="px-3 py-3">Khách hàng</th>
-                      <th className="px-3 py-3">Tiền hàng</th>
-                      <th className="px-3 py-3">Thực thu</th>
-                      <th className="px-3 py-3 text-right">Trạng thái</th>
+                      <th className="px-4 py-3">Tuyến</th>
+                      <th className="px-4 py-3">Tài xế</th>
+                      <th className="px-4 py-3">Khách hàng</th>
+                      <th className="px-4 py-3 text-right">Tiền hàng</th>
+                      <th className="px-4 py-3 text-right">Thực thu</th>
+                      <th className="px-4 py-3 text-right">Trạng thái</th>
                     </tr>
                   </thead>
-                  <tbody>
+                  <tbody className="divide-y divide-slate-100">
                     {filteredOrders.map((order) => {
                       const actualCOD = getOrderActualCOD(order);
                       const isOldBacklog = !isTodayDate(order.createdAt, order.id) &&
@@ -876,49 +908,62 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                         <tr
                           key={order.id}
                           onClick={() => openOrderDetail(order)}
-                          className="border-b border-gray-100 last:border-0 hover:bg-blue-50 cursor-pointer transition-colors"
+                          className="hover:bg-blue-50/50 cursor-pointer transition-colors"
                         >
-                          <td className="px-3 py-3 font-bold text-blue-600 whitespace-nowrap text-xs">
+                          <td className="px-4 py-3 font-semibold text-blue-600 whitespace-nowrap text-xs sm:text-sm">
                             <div>{order.routeId || '---'}</div>
                             {isOldBacklog && (
-                              <span className="inline-block mt-0.5 text-[9px] bg-amber-100 text-amber-800 px-1.5 py-0.2 rounded font-bold">
+                              <span className="inline-block mt-1 text-[11px] bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5 rounded-md font-medium mr-1">
                                 Tồn ngày cũ
                               </span>
                             )}
+                            {order.cancelReason && order.status === OrderStatus.ASSIGNED && (
+                              <span className="inline-flex items-center gap-1 mt-1 text-[11px] bg-orange-50 text-orange-700 border border-orange-200 px-2 py-0.5 rounded-md font-medium">
+                                <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" /></svg>
+                                Hẹn giao lại
+                              </span>
+                            )}
                           </td>
-                          <td className="px-3 py-3 text-gray-600 text-xs">
+                          <td className="px-4 py-3 text-slate-700 text-xs sm:text-sm">
                             <div
-                              className={`font-semibold whitespace-nowrap ${
+                              className={`font-medium whitespace-nowrap ${
                                 !order.driverId || order.driverName === 'Chưa gán'
                                   ? 'text-amber-600 italic'
-                                  : 'text-gray-800'
+                                  : 'text-slate-800'
                               }`}
                             >
                               {order.driverName || 'Chưa gán'}
                             </div>
                           </td>
-                          <td className="px-3 py-3 font-medium text-gray-800 text-xs">
-                            <div className="line-clamp-1 min-w-[110px] font-bold">{order.customerName}</div>
+                          <td className="px-4 py-3 text-slate-800 text-xs sm:text-sm">
+                            <div className="line-clamp-1 min-w-[130px] font-semibold">{order.customerName}</div>
                             {order.customerPhone && (
-                              <div className="text-[10px] text-gray-400 font-mono">{order.customerPhone}</div>
+                              <div className="text-xs text-slate-500 tabular-nums mt-0.5">{order.customerPhone}</div>
                             )}
                           </td>
-                          <td className="px-3 py-3 font-mono text-gray-600 whitespace-nowrap text-xs">
+                          <td className="px-4 py-3 text-right tabular-nums text-slate-600 whitespace-nowrap text-xs sm:text-sm">
                             {(order.orderValue || 0).toLocaleString()}
                           </td>
-                          <td className="px-3 py-3 font-mono font-bold text-green-600 whitespace-nowrap text-xs">
-                            {actualCOD !== null ? actualCOD.toLocaleString() : '-'}
+                          <td className="px-4 py-3 text-right tabular-nums font-semibold text-emerald-600 whitespace-nowrap text-xs sm:text-sm">
+                            <div>{actualCOD !== null ? actualCOD.toLocaleString() : '-'}</div>
+                            {order.status === OrderStatus.DELIVERED &&
+                              actualCOD !== null &&
+                              actualCOD < (order.orderValue || 0) && (
+                                <span className="inline-block mt-1 text-[11px] bg-red-50 text-red-600 border border-red-200 px-2 py-0.5 rounded-md font-semibold">
+                                  Thiếu {((order.orderValue || 0) - actualCOD).toLocaleString()}đ
+                                </span>
+                              )}
                           </td>
-                          <td className="px-3 py-3 text-right whitespace-nowrap">
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
                             <span
-                              className={`px-2 py-1 rounded-full text-[10px] font-bold border whitespace-nowrap ${
+                              className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border whitespace-nowrap ${
                                 order.status === OrderStatus.DELIVERED
-                                  ? 'bg-green-100 text-green-700 border-green-200'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                                   : order.status === OrderStatus.DELIVERING
-                                  ? 'bg-blue-100 text-blue-700 border-blue-200'
+                                  ? 'bg-blue-50 text-blue-700 border-blue-200'
                                   : order.status === OrderStatus.CANCELED
-                                  ? 'bg-red-100 text-red-700 border-red-200'
-                                  : 'bg-gray-100 text-gray-600 border-gray-200'
+                                  ? 'bg-red-50 text-red-700 border-red-200'
+                                  : 'bg-slate-100 text-slate-600 border-slate-200'
                               }`}
                             >
                               {statusLabels[order.status]}
@@ -929,7 +974,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                     })}
                     {filteredOrders.length === 0 && (
                       <tr>
-                        <td colSpan={6} className="py-10 text-center text-gray-400 text-xs">
+                        <td colSpan={6} className="py-12 text-center text-slate-400 text-sm">
                           Không có đơn hàng nào khớp bộ lọc hiện tại
                         </td>
                       </tr>
@@ -942,64 +987,64 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
         )}
 
         {activeTab === 'DRIVERS' && (
-          <div className="p-4 space-y-6 pb-16">
-            <div className="bg-white p-4 rounded-xl border border-gray-200 shadow-sm">
-              <h3 className="font-bold text-gray-800 mb-3 flex items-center gap-2">
+          <div className="max-w-3xl mx-auto w-full p-4 space-y-6 pb-16">
+            <div className="bg-white p-5 rounded-xl border border-slate-200/80 shadow-sm">
+              <h3 className="font-bold text-slate-800 mb-3.5 flex items-center gap-2 text-base">
                 Tạo tài khoản nhân sự mới
               </h3>
               <form onSubmit={handleCreateDriver} className="space-y-3">
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="text-xs font-bold text-gray-500 uppercase">Họ và tên</label>
+                    <label className="text-xs font-semibold text-slate-600">Họ và tên</label>
                     <input
                       required
                       type="text"
                       value={newDriverName}
                       onChange={(e) => setNewDriverName(e.target.value)}
-                      className="w-full p-2.5 border border-gray-300 rounded-lg mt-1 focus:ring-2 focus:ring-blue-500 outline-none text-sm"
+                      className="w-full p-2.5 border border-slate-300 rounded-lg mt-1 focus:ring-2 focus:ring-blue-500 outline-none text-sm"
                       placeholder="Nguyễn Văn A"
                     />
                   </div>
                   <div>
-                    <label className="text-xs font-bold text-gray-500 uppercase">Số điện thoại</label>
+                    <label className="text-xs font-semibold text-slate-600">Số điện thoại</label>
                     <input
                       type="tel"
                       value={newDriverPhone}
                       onChange={(e) => setNewDriverPhone(e.target.value)}
-                      className="w-full p-2.5 border border-gray-300 rounded-lg mt-1 focus:ring-2 focus:ring-blue-500 outline-none text-sm"
+                      className="w-full p-2.5 border border-slate-300 rounded-lg mt-1 focus:ring-2 focus:ring-blue-500 outline-none text-sm tabular-nums"
                       placeholder="090..."
                     />
                   </div>
                 </div>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
-                    <label className="text-xs font-bold text-gray-500 uppercase">Username</label>
+                    <label className="text-xs font-semibold text-slate-600">Tên đăng nhập</label>
                     <input
                       required
                       type="text"
                       value={newDriverUsername}
                       onChange={(e) => setNewDriverUsername(e.target.value)}
-                      className="w-full p-2.5 border border-gray-300 rounded-lg mt-1 focus:ring-2 focus:ring-blue-500 outline-none text-sm"
+                      className="w-full p-2.5 border border-slate-300 rounded-lg mt-1 focus:ring-2 focus:ring-blue-500 outline-none text-sm"
                       placeholder="tx1"
                     />
                   </div>
                   <div>
-                    <label className="text-xs font-bold text-gray-500 uppercase">Mật khẩu</label>
+                    <label className="text-xs font-semibold text-slate-600">Mật khẩu</label>
                     <input
                       required
                       type="text"
                       value={newDriverPassword}
                       onChange={(e) => setNewDriverPassword(e.target.value)}
-                      className="w-full p-2.5 border border-gray-300 rounded-lg mt-1 focus:ring-2 focus:ring-blue-500 outline-none text-sm"
+                      className="w-full p-2.5 border border-slate-300 rounded-lg mt-1 focus:ring-2 focus:ring-blue-500 outline-none text-sm"
                       placeholder="123456"
                     />
                   </div>
                   <div>
-                    <label className="text-xs font-bold text-gray-500 uppercase">Vai trò</label>
+                    <label className="text-xs font-semibold text-slate-600">Vai trò</label>
                     <select
                       value={newDriverRole}
                       onChange={(e) => setNewDriverRole(e.target.value as UserRole)}
-                      className="w-full p-2.5 border border-gray-300 rounded-lg mt-1 focus:ring-2 focus:ring-blue-500 outline-none text-sm bg-white"
+                      className="w-full p-2.5 border border-slate-300 rounded-lg mt-1 focus:ring-2 focus:ring-blue-500 outline-none text-sm bg-white"
                     >
                       <option value={UserRole.DRIVER}>Tài xế</option>
                       <option value={UserRole.ACCOUNTANT}>Kế toán</option>
@@ -1007,13 +1052,13 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                     </select>
                   </div>
                 </div>
-                {createDriverError && <p className="text-red-500 text-xs font-bold">{createDriverError}</p>}
+                {createDriverError && <p className="text-red-600 text-xs font-semibold">{createDriverError}</p>}
                 {createDriverSuccess && (
-                  <p className="text-green-600 text-xs font-bold">{createDriverSuccess}</p>
+                  <p className="text-emerald-600 text-xs font-semibold">{createDriverSuccess}</p>
                 )}
                 <button
                   type="submit"
-                  className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2.5 rounded-lg shadow-md active:scale-95 transition-all mt-2"
+                  className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2.5 rounded-lg shadow-sm active:scale-[0.99] transition-all mt-2 text-sm"
                 >
                   Lưu tài khoản
                 </button>
@@ -1022,10 +1067,10 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
 
             <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
               <div className="px-4 py-3 border-b border-gray-100 font-bold text-gray-800 bg-gray-50">
-                Danh sách tài xế ({drivers.length})
+                Danh sách nhân sự ({staffList.length})
               </div>
               <ul className="divide-y divide-gray-100">
-                {drivers.map((driver) => {
+                {staffList.map((driver) => {
                   const driverTodayOrders = orders.filter(
                     (o) => o.driverId === driver.id && isTodayDate(o.createdAt, o.id)
                   );
@@ -1035,17 +1080,27 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                   const activeCount = driverTodayOrders.filter(
                     (o) => o.status === OrderStatus.DELIVERING || o.status === OrderStatus.ASSIGNED
                   ).length;
+                  const isProtectedAdmin = driver.id === 'admin-1' || driver.id === currentUser?.id;
+                  const roleBadge =
+                    driver.role === UserRole.MANAGER
+                      ? { text: 'Quản lý', cls: 'bg-purple-50 text-purple-700 border-purple-200' }
+                      : driver.role === UserRole.ACCOUNTANT
+                      ? { text: 'Kế toán', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' }
+                      : { text: 'Tài xế', cls: 'bg-blue-50 text-blue-700 border-blue-200' };
 
                   return (
                     <li key={driver.id} className="p-4 flex flex-col gap-2 hover:bg-gray-50">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-3">
-                          <div className="w-10 h-10 rounded-full bg-blue-100 flex items-center justify-center text-blue-700 font-bold">
-                            {driver.fullName.charAt(0)}
+                          <div className="w-10 h-10 rounded-full bg-blue-100 flex items-center justify-center text-blue-700 font-bold shrink-0">
+                            {(driver.fullName || '?').charAt(0)}
                           </div>
                           <div>
-                            <div className="font-bold text-gray-800 flex items-center gap-2">
+                            <div className="font-bold text-gray-800 flex flex-wrap items-center gap-1.5">
                               {driver.fullName}
+                              <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${roleBadge.cls}`}>
+                                {roleBadge.text}
+                              </span>
                               <span
                                 className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
                                   driver.status === 'INACTIVE'
@@ -1059,13 +1114,15 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                             <div className="text-xs text-gray-500">
                               @{driver.username} {driver.phone ? `• ${driver.phone}` : ''}
                             </div>
-                            <div className="text-[11px] text-blue-600 font-semibold mt-0.5">
-                              Hôm nay: {deliveredCount} hoàn tất • {activeCount} đang giao
-                            </div>
+                            {driver.role === UserRole.DRIVER && (
+                              <div className="text-[11px] text-blue-600 font-semibold mt-0.5">
+                                Hôm nay: {deliveredCount} hoàn tất • {activeCount} đang giao
+                              </div>
+                            )}
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             onClick={() => {
                               setEditingDriver(driver);
@@ -1075,19 +1132,24 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                           >
                             Đổi MK
                           </button>
-                          <button
-                            onClick={() => handleToggleDriverStatus(driver)}
-                            className="px-2.5 py-1 text-xs font-bold bg-amber-50 hover:bg-amber-100 text-amber-700 rounded-lg border border-amber-200"
-                          >
-                            {driver.status === 'INACTIVE' ? 'Mở khóa' : 'Khóa'}
-                          </button>
-                          <button
-                            onClick={() => handleDeleteDriver(driver)}
-                            className="p-1.5 text-red-500 hover:bg-red-50 rounded-lg"
-                            title="Xóa tài khoản"
-                          >
-                            ✕
-                          </button>
+                          {!isProtectedAdmin && (
+                            <>
+                              <button
+                                onClick={() => handleToggleDriverStatus(driver)}
+                                className="px-2.5 py-1 text-xs font-bold bg-amber-50 hover:bg-amber-100 text-amber-700 rounded-lg border border-amber-200"
+                              >
+                                {driver.status === 'INACTIVE' ? 'Mở khóa' : 'Khóa'}
+                              </button>
+                              <button
+                                onClick={() => handleDeleteDriver(driver)}
+                                className="p-1.5 text-red-500 hover:bg-red-50 rounded-lg"
+                                title="Xóa tài khoản"
+                                aria-label="Xóa tài khoản"
+                              >
+                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
 
@@ -1123,7 +1185,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
         )}
 
         {activeTab === 'CUSTOMERS' && (
-          <div className="p-4 space-y-6 pb-16">
+          <div className="max-w-3xl mx-auto w-full p-4 space-y-6 pb-16">
             {showMapPicker && (
               <MapPicker
                 onLocationSelected={(location, addr) => {
@@ -1134,38 +1196,38 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                 onCancel={() => setShowMapPicker(false)}
               />
             )}
-            <div className="bg-white p-4 rounded-xl border border-gray-200 shadow-sm relative">
-              <h3 className="font-bold text-gray-800 mb-3 flex items-center gap-2">
+            <div className="bg-white p-5 rounded-xl border border-slate-200/80 shadow-sm relative">
+              <h3 className="font-bold text-slate-800 mb-3.5 flex items-center gap-2 text-base">
                 Thêm khách hàng mới
               </h3>
 
               <form onSubmit={handleAddCustomer} className="space-y-3">
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="text-xs font-bold text-gray-500 uppercase">Tên khách hàng</label>
+                    <label className="text-xs font-semibold text-slate-600">Tên khách hàng</label>
                     <input
                       required
                       type="text"
                       value={newCustName}
                       onChange={(e) => setNewCustName(e.target.value)}
-                      className="w-full p-2.5 border border-gray-300 rounded-lg mt-1 focus:ring-2 focus:ring-purple-500 outline-none text-sm"
+                      className="w-full p-2.5 border border-slate-300 rounded-lg mt-1 focus:ring-2 focus:ring-blue-500 outline-none text-sm"
                       placeholder="Công ty ABC..."
                     />
                   </div>
                   <div>
-                    <label className="text-xs font-bold text-gray-500 uppercase">Số điện thoại</label>
+                    <label className="text-xs font-semibold text-slate-600">Số điện thoại</label>
                     <input
                       type="tel"
                       value={newCustPhone}
                       onChange={(e) => setNewCustPhone(e.target.value)}
-                      className="w-full p-2.5 border border-gray-300 rounded-lg mt-1 focus:ring-2 focus:ring-purple-500 outline-none text-sm"
+                      className="w-full p-2.5 border border-slate-300 rounded-lg mt-1 focus:ring-2 focus:ring-blue-500 outline-none text-sm tabular-nums"
                       placeholder="090..."
                     />
                   </div>
                 </div>
 
                 <div className="relative">
-                  <label className="text-xs font-bold text-gray-500 uppercase">Địa chỉ</label>
+                  <label className="text-xs font-semibold text-slate-600">Địa chỉ</label>
                   <div className="relative mt-1">
                     <input
                       required
@@ -1175,24 +1237,24 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                       onFocus={() => {
                         if (newCustAddress.length > 2) setShowSuggestions(true);
                       }}
-                      className="w-full p-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 outline-none text-sm"
+                      className="w-full p-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm"
                       placeholder="Số nhà, tên đường..."
                       autoComplete="off"
                     />
                     {isSearching && (
                       <div className="absolute right-3 top-3">
-                        <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-purple-600"></div>
+                        <div className="animate-spin rounded-full h-4 w-4 border-2 border-slate-200 border-t-blue-600"></div>
                       </div>
                     )}
                   </div>
 
                   {showSuggestions && searchResults.length > 0 && (
-                    <ul className="absolute z-[60] w-full bg-white border border-gray-200 rounded-b-xl shadow-2xl max-h-60 overflow-y-auto">
+                    <ul className="absolute z-[60] w-full bg-white border border-slate-200 rounded-b-xl shadow-2xl max-h-60 overflow-y-auto">
                       {searchResults.map((result) => (
                         <li
                           key={result.place_id}
                           onClick={() => selectAddress(result)}
-                          className="p-3 hover:bg-purple-50 cursor-pointer border-b border-gray-50 last:border-0 text-xs text-gray-700"
+                          className="p-3 hover:bg-blue-50 cursor-pointer border-b border-slate-50 last:border-0 text-xs text-slate-700"
                         >
                           {result.display_name}
                         </li>
@@ -1202,55 +1264,56 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                   <button
                     type="button"
                     onClick={() => setShowMapPicker(true)}
-                    className="mt-2 w-full bg-green-50 hover:bg-green-100 text-green-700 font-bold py-2.5 rounded-xl border border-green-200 flex items-center justify-center gap-2 transition-all text-xs"
+                    className="mt-2.5 w-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold py-2.5 rounded-xl border border-emerald-200 flex items-center justify-center gap-2 transition-all text-xs"
                   >
                     Chọn vị trí trên bản đồ (chính xác hơn)
                   </button>
                 </div>
 
-                {addCustSuccess && <p className="text-green-600 text-xs font-bold">{addCustSuccess}</p>}
+                {addCustSuccess && <p className="text-emerald-600 text-xs font-semibold">{addCustSuccess}</p>}
                 <button
                   type="submit"
-                  className="w-full bg-purple-600 hover:bg-purple-700 text-white font-bold py-3 rounded-xl shadow-lg active:scale-95 transition-all"
+                  className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2.5 rounded-lg shadow-sm active:scale-[0.99] transition-all text-sm"
                 >
                   Lưu khách hàng
                 </button>
               </form>
             </div>
 
-            <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
-              <div className="px-4 py-3 border-b border-gray-100 font-bold text-gray-800 bg-gray-50 flex items-center justify-between gap-2">
+            <div className="bg-white rounded-xl shadow-sm border border-slate-200/80 overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-100 font-bold text-slate-800 bg-slate-50 flex items-center justify-between gap-2">
                 <span className="text-sm">Danh bạ ({filteredCustomers.length})</span>
                 <input
                   type="text"
                   value={custSearchQuery}
                   onChange={(e) => setCustSearchQuery(e.target.value)}
                   placeholder="Tìm khách hàng..."
-                  className="px-3 py-1.5 text-xs border border-gray-200 rounded-lg font-normal outline-none focus:ring-2 focus:ring-purple-500"
+                  className="px-3 py-1.5 text-xs border border-slate-200 rounded-lg font-normal outline-none focus:ring-2 focus:ring-blue-500 bg-white"
                 />
               </div>
-              <ul className="divide-y divide-gray-100 max-h-[500px] overflow-y-auto">
+              <ul className="divide-y divide-slate-100 max-h-[500px] overflow-y-auto">
                 {filteredCustomers.map((cust) => (
-                  <li key={cust.id} className="p-4 hover:bg-gray-50 transition-colors">
+                  <li key={cust.id} className="p-4 hover:bg-slate-50 transition-colors">
                     <div className="flex justify-between items-start">
                       <div className="flex gap-3">
-                        <div className="w-10 h-10 bg-gray-100 rounded-full flex items-center justify-center text-gray-500 font-bold shrink-0">
+                        <div className="w-10 h-10 bg-slate-100 rounded-full flex items-center justify-center text-slate-600 font-bold shrink-0">
                           {cust.name.charAt(0)}
                         </div>
                         <div>
-                          <div className="font-bold text-gray-800 text-sm">{cust.name}</div>
-                          <div className="text-xs text-gray-500 mt-0.5 leading-snug">{cust.address}</div>
+                          <div className="font-bold text-slate-800 text-sm">{cust.name}</div>
+                          <div className="text-xs text-slate-500 mt-0.5 leading-snug">{cust.address}</div>
                           {cust.phone && (
-                            <div className="text-xs text-blue-600 mt-1 font-mono font-bold">{cust.phone}</div>
+                            <div className="text-xs text-blue-600 mt-1 tabular-nums font-semibold">{cust.phone}</div>
                           )}
                         </div>
                       </div>
                       <button
                         onClick={() => handleDeleteCustomer(cust)}
-                        className="text-gray-300 hover:text-red-500 p-1 text-xs"
+                        className="text-slate-400 hover:text-red-600 p-1.5 rounded-lg hover:bg-red-50 transition-colors"
                         title="Xóa khách hàng"
+                        aria-label="Xóa khách hàng"
                       >
-                        ✕
+                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
                       </button>
                     </div>
                   </li>
@@ -1262,7 +1325,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
 
         {activeTab === 'MAP' && (
           <div
-            className="p-4"
+            className="max-w-6xl mx-auto w-full p-4"
             style={{ height: 'calc(100vh - 120px)', paddingBottom: '16px', boxSizing: 'border-box' }}
           >
             <div
@@ -1277,7 +1340,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
 
       {/* Modal Chi tiết & Điều phối đơn hàng */}
       {selectedOrder && (
-        <div className="absolute inset-0 z-50 flex items-end sm:items-center justify-center pointer-events-none">
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center pointer-events-none">
           <div
             className="fixed inset-0 bg-black/50 pointer-events-auto transition-opacity"
             onClick={() => setSelectedOrder(null)}
@@ -1311,26 +1374,27 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                 </button>
                 <button
                   onClick={() => setSelectedOrder(null)}
-                  className="bg-gray-100 p-2 rounded-full hover:bg-gray-200"
+                  className="bg-slate-100 p-2 rounded-full hover:bg-slate-200 text-slate-600 transition-colors"
+                  aria-label="Đóng chi tiết"
                 >
-                  ✕
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
                 </button>
               </div>
             </div>
 
-            <div className="p-5 space-y-5">
+            <div className="p-5 space-y-5 tabular-nums">
               {/* Khu vực Phân công / Chuyển Tài xế nhanh */}
               <div className="bg-blue-50 p-3.5 rounded-xl border border-blue-100 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div>
-                    <div className="text-[10px] text-blue-700 uppercase font-bold">Trạng thái</div>
+                    <div className="text-xs text-blue-700 font-semibold">Trạng thái</div>
                     <div className="text-blue-900 font-bold text-base">
                       {statusLabels[selectedOrder.status]}
                     </div>
                   </div>
                   {selectedOrder.completedAtFormatted && (
                     <div className="text-right">
-                      <div className="text-[10px] text-blue-700 uppercase font-bold">Hoàn thành lúc</div>
+                      <div className="text-xs text-blue-700 font-semibold">Hoàn thành lúc</div>
                       <div className="text-xs font-semibold text-blue-900">
                         {selectedOrder.completedAtFormatted}
                       </div>
@@ -1339,13 +1403,13 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                 </div>
 
                 <div className="pt-2 border-t border-blue-200/60">
-                  <label className="block text-[10px] text-blue-800 uppercase font-bold mb-1">
-                    Điều phối Tài xế phụ trách
+                  <label className="block text-xs text-blue-800 font-semibold mb-1">
+                    Điều phối tài xế phụ trách
                   </label>
                   <select
                     value={selectedOrder.driverId || ''}
                     onChange={(e) => handleAssignDriverChange(e.target.value)}
-                    className="w-full p-2 bg-white border border-blue-200 rounded-lg text-sm font-bold text-gray-800 outline-none focus:ring-2 focus:ring-blue-500"
+                    className="w-full p-2 bg-white border border-blue-200 rounded-lg text-sm font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-blue-500"
                   >
                     <option value="">-- Chưa gán (Để trên kho đơn mới) --</option>
                     {drivers
@@ -1361,61 +1425,94 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
 
               {/* Form sửa đơn hoặc hiển thị thông tin */}
               {isEditingOrder ? (
-                <div className="bg-gray-50 p-4 rounded-xl border border-gray-200 space-y-3">
-                  <div className="grid grid-cols-2 gap-2">
+                <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
+                  <div className="grid grid-cols-2 gap-2.5">
                     <div>
-                      <label className="text-[10px] font-bold text-gray-500 uppercase">Khách hàng</label>
+                      <label className="text-xs font-semibold text-slate-600">Khách hàng</label>
                       <input
                         type="text"
                         value={editCustomerName}
                         onChange={(e) => setEditCustomerName(e.target.value)}
-                        className="w-full p-2 border border-gray-300 rounded-lg text-sm font-bold"
+                        className="w-full p-2 border border-slate-300 rounded-lg text-sm font-semibold mt-1"
                       />
                     </div>
                     <div>
-                      <label className="text-[10px] font-bold text-gray-500 uppercase">SĐT</label>
+                      <label className="text-xs font-semibold text-slate-600">Số điện thoại</label>
                       <input
                         type="text"
                         value={editCustomerPhone}
                         onChange={(e) => setEditCustomerPhone(e.target.value)}
-                        className="w-full p-2 border border-gray-300 rounded-lg text-sm"
+                        className="w-full p-2 border border-slate-300 rounded-lg text-sm tabular-nums mt-1"
                       />
                     </div>
                   </div>
                   <div>
-                    <label className="text-[10px] font-bold text-gray-500 uppercase">Địa chỉ</label>
+                    <label className="text-xs font-semibold text-slate-600">Địa chỉ</label>
                     <input
                       type="text"
                       value={editAddress}
                       onChange={(e) => setEditAddress(e.target.value)}
-                      className="w-full p-2 border border-gray-300 rounded-lg text-sm"
+                      className="w-full p-2 border border-slate-300 rounded-lg text-sm mt-1"
                     />
                   </div>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="text-xs font-semibold text-slate-600">Hàng hóa</label>
+                    <input
+                      type="text"
+                      value={editItems}
+                      onChange={(e) => setEditItems(e.target.value)}
+                      placeholder="Tên hàng hóa, số lượng..."
+                      className="w-full p-2 border border-slate-300 rounded-lg text-sm mt-1"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
                     <div>
-                      <label className="text-[10px] font-bold text-gray-500 uppercase">Giá trị COD</label>
+                      <label className="text-xs font-semibold text-slate-600">Tiền hàng (đ)</label>
                       <input
                         type="text"
                         value={editOrderValue}
                         onChange={(e) => setEditOrderValue(e.target.value)}
-                        className="w-full p-2 border border-gray-300 rounded-lg text-sm font-mono font-bold"
+                        className="w-full p-2 border border-slate-300 rounded-lg text-sm tabular-nums font-bold mt-1"
                       />
                     </div>
                     <div>
-                      <label className="text-[10px] font-bold text-gray-500 uppercase">Tuyến</label>
+                      <label className="text-xs font-semibold text-slate-600">Thực thu COD (đ)</label>
+                      <input
+                        type="text"
+                        value={editCodAmount}
+                        onChange={(e) => setEditCodAmount(e.target.value)}
+                        className="w-full p-2 border border-slate-300 rounded-lg text-sm tabular-nums font-bold text-emerald-700 mt-1"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="text-xs font-semibold text-slate-600">Tuyến</label>
                       <input
                         type="text"
                         value={editRouteId}
                         onChange={(e) => setEditRouteId(e.target.value)}
-                        className="w-full p-2 border border-gray-300 rounded-lg text-sm"
+                        className="w-full p-2 border border-slate-300 rounded-lg text-sm mt-1"
                       />
                     </div>
                     <div>
-                      <label className="text-[10px] font-bold text-gray-500 uppercase">Trạng thái</label>
+                      <label className="text-xs font-semibold text-slate-600">Hình thức TT</label>
+                      <select
+                        value={editPaymentMethod}
+                        onChange={(e) => setEditPaymentMethod(e.target.value)}
+                        className="w-full p-2 border border-slate-300 rounded-lg text-sm bg-white mt-1"
+                      >
+                        <option value={PaymentMethod.CASH}>Tiền mặt</option>
+                        <option value={PaymentMethod.TRANSFER}>Chuyển khoản</option>
+                        <option value={PaymentMethod.QR}>Mã QR</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-xs font-semibold text-slate-600">Trạng thái</label>
                       <select
                         value={editStatus}
                         onChange={(e) => setEditStatus(e.target.value as OrderStatus)}
-                        className="w-full p-2 border border-gray-300 rounded-lg text-sm bg-white"
+                        className="w-full p-2 border border-slate-300 rounded-lg text-sm bg-white mt-1"
                       >
                         {Object.entries(statusLabels).map(([k, v]) => (
                           <option key={k} value={k}>
@@ -1426,18 +1523,18 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                     </div>
                   </div>
                   <div>
-                    <label className="text-[10px] font-bold text-gray-500 uppercase">Ghi chú</label>
+                    <label className="text-xs font-semibold text-slate-600">Ghi chú</label>
                     <input
                       type="text"
                       value={editNote}
                       onChange={(e) => setEditNote(e.target.value)}
-                      className="w-full p-2 border border-gray-300 rounded-lg text-sm"
+                      className="w-full p-2 border border-slate-300 rounded-lg text-sm mt-1"
                     />
                   </div>
                   <button
                     onClick={handleSaveOrderEdit}
                     disabled={isSavingOrderEdit}
-                    className="w-full py-2.5 bg-blue-600 text-white font-bold rounded-lg text-sm shadow"
+                    className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-lg text-sm shadow-sm transition-colors"
                   >
                     {isSavingOrderEdit ? 'Đang lưu...' : 'Lưu cập nhật đơn hàng'}
                   </button>
@@ -1445,42 +1542,66 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
               ) : (
                 <div className="space-y-4">
                   <div>
-                    <label className="text-xs font-bold text-gray-400 uppercase">Khách hàng</label>
-                    <div className="font-bold text-gray-800 text-lg">{selectedOrder.customerName}</div>
+                    <label className="text-xs font-semibold text-slate-500">Khách hàng</label>
+                    <div className="font-bold text-slate-800 text-base">{selectedOrder.customerName}</div>
                     {selectedOrder.customerPhone && (
                       <a
                         href={`tel:${selectedOrder.customerPhone}`}
-                        className="text-blue-600 font-bold font-mono text-sm underline"
+                        className="text-blue-600 font-semibold tabular-nums text-sm underline"
                       >
                         {selectedOrder.customerPhone}
                       </a>
                     )}
-                    <div className="text-gray-600 text-sm mt-0.5">{selectedOrder.address}</div>
+                    <div className="text-slate-600 text-sm mt-0.5">{selectedOrder.address}</div>
                   </div>
 
-                  <div className="grid grid-cols-3 border-t border-b border-gray-100 py-3 gap-2">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 border-t border-b border-slate-100 py-3 gap-3">
                     <div>
-                      <label className="text-[10px] font-bold text-gray-400 uppercase">Tiền hàng</label>
-                      <div className="font-mono font-bold text-gray-800 text-base">
+                      <label className="text-xs font-semibold text-slate-500">Tiền hàng</label>
+                      <div className="tabular-nums font-bold text-slate-800 text-sm">
                         {(selectedOrder.orderValue || 0).toLocaleString()} đ
                       </div>
                     </div>
                     <div>
-                      <label className="text-[10px] font-bold text-gray-400 uppercase">Thực thu COD</label>
-                      <div className="font-mono font-bold text-green-600 text-base">
+                      <label className="text-xs font-semibold text-slate-500">Thực thu COD</label>
+                      <div className="tabular-nums font-bold text-emerald-600 text-sm">
                         {getOrderActualCOD(selectedOrder) !== null
                           ? `${getOrderActualCOD(selectedOrder)!.toLocaleString()} đ`
                           : '---'}
                       </div>
                     </div>
-                    <div className="text-right">
-                      <label className="text-[10px] font-bold text-gray-400 uppercase">Tuyến</label>
-                      <div className="text-blue-600 font-bold text-sm">{selectedOrder.routeId || '---'}</div>
+                    <div>
+                      <label className="text-xs font-semibold text-slate-500">Hình thức TT</label>
+                      <div className="font-semibold text-slate-700 text-xs mt-0.5">
+                        {formatPaymentMethod(selectedOrder.paymentMethod || selectedOrder.codTransaction?.method)}
+                        {selectedOrder.isSettled && (
+                          <span className="ml-1 text-[11px] bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded border border-emerald-200">
+                            Đã nộp ca
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div>
+                      <label className="text-xs font-semibold text-slate-500">Tuyến</label>
+                      <div className="text-blue-600 font-semibold text-xs mt-0.5">{selectedOrder.routeId || '---'}</div>
                     </div>
                   </div>
 
+                  {selectedOrder.items && selectedOrder.items.length > 0 && (
+                    <div className="text-xs text-slate-700 bg-slate-50 p-2.5 rounded-lg border border-slate-100">
+                      <b className="text-slate-500 font-semibold block mb-0.5">Hàng hóa:</b>
+                      {selectedOrder.items.join(', ')}
+                    </div>
+                  )}
+
+                  {selectedOrder.cancelReason && (
+                    <div className="bg-red-50 p-3 rounded-lg border border-red-200 text-xs text-red-700 font-medium">
+                      <b>Lý do sự cố / hủy:</b> {selectedOrder.cancelReason}
+                    </div>
+                  )}
+
                   {selectedOrder.note && (
-                    <div className="bg-yellow-50 p-3 rounded-lg border border-yellow-200 text-xs text-gray-800 font-medium">
+                    <div className="bg-amber-50 p-3 rounded-lg border border-amber-200 text-xs text-slate-800 font-medium">
                       <b>Ghi chú:</b> {selectedOrder.note}
                     </div>
                   )}
@@ -1489,11 +1610,11 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
 
               {/* Ảnh khi tạo đơn */}
               <div>
-                <label className="text-xs font-bold text-gray-400 uppercase mb-2 block">
+                <label className="text-xs font-semibold text-slate-500 mb-2 block">
                   Ảnh khi tạo đơn
                 </label>
                 {selectedOrder.orderImage ? (
-                  <div className="rounded-xl overflow-hidden border border-gray-200 bg-gray-900">
+                  <div className="rounded-xl overflow-hidden border border-slate-200 bg-slate-900">
                     <img
                       src={getDirectDriveUrl(selectedOrder.orderImage)}
                       alt="Order Creation"
@@ -1501,7 +1622,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                     />
                   </div>
                 ) : (
-                  <div className="bg-gray-100 rounded-xl p-4 text-center text-xs text-gray-400 border border-dashed border-gray-300">
+                  <div className="bg-slate-50 rounded-xl p-4 text-center text-xs text-slate-400 border border-dashed border-slate-300">
                     Không có ảnh tạo đơn
                   </div>
                 )}
@@ -1509,7 +1630,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
 
               {/* Ảnh xác thực POD */}
               <div>
-                <label className="text-xs font-bold text-gray-400 uppercase mb-2 block">
+                <label className="text-xs font-semibold text-slate-500 mb-2 block">
                   Hình ảnh xác thực giao hàng (POD)
                 </label>
                 {selectedOrder.proofOfDelivery && selectedOrder.proofOfDelivery.imageUrl ? (

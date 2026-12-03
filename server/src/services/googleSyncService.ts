@@ -6,7 +6,7 @@ dotenv.config();
 const GOOGLE_SCRIPT_URL = process.env.GOOGLE_SCRIPT_URL || 'https://script.google.com/macros/s/AKfycbxIN0yxGmHN2GELHmaiGkfeekOyQt8sJjUNU_gRqOBtgcqZfb98P6J3qQK_pGWlGG0l/exec';
 
 export const syncToGoogleSheetAsync = (action: string, payload: any) => {
-  if (!GOOGLE_SCRIPT_URL) return;
+  if (!GOOGLE_SCRIPT_URL || process.env.DISABLE_GOOGLE_SYNC === 'true') return;
 
   // Run in background (fire-and-forget / non-blocking)
   setImmediate(async () => {

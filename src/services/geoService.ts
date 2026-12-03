@@ -25,24 +25,35 @@ export const calculateDistance = (
 export const getCurrentLocation = (): Promise<GeoLocation> => {
   return new Promise((resolve, reject) => {
     if (!navigator.geolocation) return reject(new Error('Geolocation not available'));
-    const timer = setTimeout(() => reject(new Error('Geolocation timeout')), 10000);
+
+    const onSuccess = (pos: GeolocationPosition) => {
+      localStorage.setItem('gps_permission_granted', 'true');
+      resolve({
+        lat: pos.coords.latitude,
+        lng: pos.coords.longitude,
+        accuracy: pos.coords.accuracy || 0,
+        timestamp: pos.timestamp || Date.now()
+      });
+    };
+
     navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        clearTimeout(timer);
-        localStorage.setItem('gps_permission_granted', 'true');
-        resolve({
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracy: pos.coords.accuracy || 0,
-          timestamp: pos.timestamp || Date.now()
-        });
+      onSuccess,
+      (err) => {
+        // Nếu người dùng từ chối quyền rõ ràng (PERMISSION_DENIED = 1)
+        if (err.code === 1) {
+          localStorage.removeItem('gps_permission_granted');
+          return reject(new Error('Người dùng từ chối cấp quyền vị trí trên trình duyệt.'));
+        }
+        // Nếu bị timeout hoặc yếu sóng vệ tinh trong nhà kho -> tự động fallback sang định vị Wi-Fi / Trạm phát sóng
+        navigator.geolocation.getCurrentPosition(
+          onSuccess,
+          () => {
+            reject(new Error('Không thể lấy tín hiệu GPS. Vui lòng bật Vị trí trên thiết bị.'));
+          },
+          { enableHighAccuracy: false, timeout: 8000, maximumAge: 30000 }
+        );
       },
-      () => {
-        clearTimeout(timer);
-        localStorage.removeItem('gps_permission_granted');
-        reject(new Error('Người dùng từ chối cấp quyền thông qua trình duyệt hoặc thiết bị tắt GPS.'));
-      },
-      { enableHighAccuracy: true, maximumAge: 0 }
+      { enableHighAccuracy: true, timeout: 7000, maximumAge: 15000 }
     );
   });
 };

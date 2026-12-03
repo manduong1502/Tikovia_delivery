@@ -1,3 +1,5 @@
+// Self-hosted Be Vietnam Pro font (Vietnamese + Latin)
+import "@/css/fonts.css";
 // Tailwind stylesheet
 import "@/css/tailwind.scss";
 // Your stylesheet

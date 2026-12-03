@@ -157,9 +157,9 @@ const KiotVietSyncModal: React.FC<KiotVietSyncModalProps> = ({ onClose, onSyncCo
 
         <div className="p-5 space-y-4">
           {step === 'AUTH' ? (
-            <form onSubmit={handleAuth} className="space-y-3">
+            <form onSubmit={handleAuth} className="space-y-3.5">
               <div>
-                <label className="block text-xs font-bold text-gray-500 uppercase mb-1">
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
                   Tên gian hàng (Retailer)
                 </label>
                 <input
@@ -168,29 +168,29 @@ const KiotVietSyncModal: React.FC<KiotVietSyncModalProps> = ({ onClose, onSyncCo
                   value={retailer}
                   onChange={(e) => setRetailer(e.target.value)}
                   placeholder="VD: tikovia"
-                  className="w-full p-2.5 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm"
+                  className="w-full p-2.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm"
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Client ID</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Client ID</label>
                 <input
                   required
                   type="text"
                   value={clientId}
                   onChange={(e) => setClientId(e.target.value)}
                   placeholder="Client ID từ KiotViet..."
-                  className="w-full p-2.5 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm font-mono"
+                  className="w-full p-2.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm font-mono"
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Client Secret</label>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Client Secret</label>
                 <input
                   required
                   type="password"
                   value={clientSecret}
                   onChange={(e) => setClientSecret(e.target.value)}
                   placeholder="••••••••••••"
-                  className="w-full p-2.5 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm font-mono"
+                  className="w-full p-2.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm font-mono"
                 />
               </div>
 

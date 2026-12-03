@@ -91,11 +91,11 @@ const MapPicker: React.FC<MapPickerProps> = ({ onLocationSelected, onCancel, ini
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-white">
-      <div className="p-4 bg-white pt-9 shadow-md flex justify-between items-center z-10">
-        <button onClick={onCancel} className="text-gray-600 font-medium px-4 py-2 bg-gray-100 rounded-full">
+      <div className="safe-top-header px-4 pb-3.5 bg-white border-b border-slate-200 flex justify-between items-center z-10">
+        <button onClick={onCancel} className="text-slate-700 text-sm font-semibold px-4 py-1.5 bg-slate-100 hover:bg-slate-200 rounded-full transition-colors">
           Hủy
         </button>
-        <h2 className="font-bold text-lg">Chọn vị trí</h2>
+        <h2 className="font-bold text-base text-slate-900">Chọn vị trí giao hàng</h2>
         <div className="w-[60px]"></div>
       </div>
 

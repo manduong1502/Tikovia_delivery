@@ -56,10 +56,10 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
     loadMyReports();
   }, []);
 
-  // Lấy toàn bộ đơn hoàn tất của tài xế trong ngày hôm nay (hoặc đơn hoàn tất hôm nay)
+  // Lấy toàn bộ đơn hoàn tất của tài xế trong ngày hôm nay hoặc đơn đã giao nhưng chưa nộp tiền ca
   const currentOrders = orders.filter((o) => {
     if (o.status !== OrderStatus.DELIVERED) return false;
-    return isTodayDate(o.updatedAt || o.createdAt, o.id);
+    return !o.isSettled || isTodayDate(o.updatedAt || o.createdAt, o.id);
   });
 
   const todayStr = new Date().toDateString();
@@ -83,24 +83,38 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
 
   const totalDelivered = unsubmittedOrders.length;
   const totalOrderValue = currentOrders.reduce((sum, o) => sum + (Number(o.orderValue) || 0), 0);
+  const unsubmittedOrderValue = unsubmittedOrders.reduce((sum, o) => sum + (Number(o.orderValue) || 0), 0);
 
   const totalCOD = unsubmittedOrders.reduce((sum, o) => {
     const cod = getOrderActualCOD(o);
     return sum + (cod !== null ? cod : Number(o.orderValue) || 0);
   }, 0);
 
+  const totalCashCOD = unsubmittedOrders.reduce((sum, o) => {
+    const m = String(o.paymentMethod || o.codTransaction?.method || 'CASH').toUpperCase();
+    if (m === 'TRANSFER' || m === 'BANK_TRANSFER' || m === 'QR' || m === 'VIETQR') return sum;
+    const cod = getOrderActualCOD(o);
+    return sum + (cod !== null ? cod : Number(o.orderValue) || 0);
+  }, 0);
+
+  const totalBankCOD = Math.max(0, totalCOD - totalCashCOD);
+
   useEffect(() => {
     const activeRoutes = Array.from(
       new Set(unsubmittedOrders.map((o) => (o.routeId || '').trim()).filter(Boolean))
     );
     if (activeRoutes.length > 0) {
-      const suggestedName = activeRoutes.join(', ');
       setRouteHandovers((prev) => {
         if (
           prev.length === 1 &&
+          !prev[0].image &&
           (prev[0].name === 'Tuyến 1' || prev[0].name === 'Tuyến mới' || prev[0].name === '')
         ) {
-          return [{ ...prev[0], name: suggestedName }];
+          return activeRoutes.map((rName, idx) => ({
+            id: `${Date.now()}-${idx}`,
+            name: rName,
+            image: ''
+          }));
         }
         return prev;
       });
@@ -220,10 +234,31 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
     const routeNamesSubmitted = routeHandovers.map((r) => r.name).join(', ');
     const orderIdsToSettle = unsubmittedOrders.map((o) => o.id);
 
-    const routeBreakdown = routeHandovers.map((r) => ({
-      routeName: r.name,
-      cod: getRouteCOD(r.name) || totalCOD
-    }));
+    const routeBreakdown =
+      routeHandovers.length === 1
+        ? [
+            {
+              routeName: routeHandovers[0].name || 'Tuyến 1',
+              cod: totalCOD
+            }
+          ]
+        : (() => {
+            const rawList = routeHandovers.map((r) => ({
+              routeName: r.name,
+              cod: getRouteCOD(r.name)
+            }));
+            const matchedSum = rawList.reduce((s, item) => s + item.cod, 0);
+            const remainder = Math.max(0, totalCOD - matchedSum);
+            const zeroItems = rawList.filter((item) => item.cod === 0);
+            if (remainder > 0 && zeroItems.length > 0) {
+              const splitShare = Math.round(remainder / zeroItems.length);
+              return rawList.map((item) => ({
+                ...item,
+                cod: item.cod > 0 ? item.cod : splitShare
+              }));
+            }
+            return rawList;
+          })();
 
     const payload = {
       action: 'saveShiftReport',
@@ -232,7 +267,7 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
       driverUsername: currentUser.username,
       shiftName: `Nộp tuyến: ${routeNamesSubmitted || 'Chưa đặt tên tuyến'}`,
       totalDelivered,
-      totalOrderValue,
+      totalOrderValue: unsubmittedOrderValue,
       totalCOD,
       additionalFee: parsedFee,
       feeNote,
@@ -297,14 +332,21 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
       </div>
 
       {/* Thẻ Tổng quan */}
-      <div className="bg-gradient-to-br from-blue-600 to-indigo-700 rounded-2xl p-6 text-white shadow-lg relative overflow-hidden">
-        <div className="absolute top-0 right-0 -mr-8 -mt-8 w-32 h-32 rounded-full bg-white opacity-10"></div>
-        <div className="absolute bottom-0 right-10 -mb-4 w-16 h-16 rounded-full bg-white opacity-10"></div>
-
-        <p className="text-blue-100 text-sm font-medium mb-1">Tiền COD chưa nộp (Thực thu)</p>
-        <div className="text-4xl font-extrabold tracking-tight mb-2">
-          {totalCOD.toLocaleString()} <span className="text-lg font-normal text-blue-200">đ</span>
+      <div className="bg-blue-600 rounded-2xl p-5 text-white shadow-sm relative overflow-hidden tabular-nums">
+        <p className="text-blue-100 text-xs font-medium mb-1">Tiền COD chưa nộp (Thực thu)</p>
+        <div className="text-3xl font-bold tracking-tight mb-2">
+          {totalCOD.toLocaleString()} <span className="text-base font-normal text-blue-200">đ</span>
         </div>
+        {totalCOD > 0 && (
+          <div className="flex flex-wrap gap-2 text-xs font-semibold text-blue-100 mb-2">
+            <span className="bg-white/15 px-2.5 py-1 rounded-lg">
+              Tiền mặt: <b>{totalCashCOD.toLocaleString()}đ</b>
+            </span>
+            <span className="bg-white/15 px-2.5 py-1 rounded-lg">
+              CK / QR: <b>{totalBankCOD.toLocaleString()}đ</b>
+            </span>
+          </div>
+        )}
         {parsedFeePreview > 0 && (
           <div className="text-xs text-emerald-200 font-bold mb-3">
             Thực nộp sau trừ phí ({parsedFeePreview.toLocaleString()}đ):{' '}
@@ -352,7 +394,7 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
                 setAdditionalFee(raw ? parseInt(raw, 10).toLocaleString('en-US') : '');
               }}
               placeholder="VD: 50,000"
-              className="w-full pl-4 pr-10 py-3 rounded-xl border border-gray-300 focus:ring-2 focus:ring-blue-500 outline-none transition-all font-mono text-lg"
+              className="w-full pl-4 pr-10 py-3 rounded-xl border border-slate-300 focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 outline-none transition-colors tabular-nums font-semibold text-base"
             />
             <span className="absolute right-4 top-1/2 -translate-y-1/2 text-gray-400 font-bold">
               đ
@@ -419,9 +461,10 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
             <button
               type="button"
               onClick={() => setFeeImage('')}
-              className="absolute -top-2 -right-2 bg-red-500 text-white rounded-full p-1 shadow-md hover:bg-red-600"
+              className="absolute -top-2 -right-2 bg-red-600 text-white rounded-full p-1 shadow-sm hover:bg-red-700"
+              aria-label="Xóa ảnh biên lai phí"
             >
-              ✕
+              <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" /></svg>
             </button>
           </div>
         )}
@@ -458,9 +501,10 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
               {routeHandovers.length > 1 && (
                 <button
                   onClick={() => setRouteHandovers((prev) => prev.filter((r) => r.id !== route.id))}
-                  className="absolute -top-2 -right-2 bg-red-50 text-red-500 hover:bg-red-500 hover:text-white rounded-full p-1.5 shadow-sm transition-all border border-red-100 z-10 text-xs"
+                  className="absolute -top-2 -right-2 bg-red-50 text-red-600 hover:bg-red-600 hover:text-white rounded-full p-1.5 shadow-sm transition-colors border border-red-200 z-10"
+                  aria-label="Xóa tuyến"
                 >
-                  ✕
+                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" /></svg>
                 </button>
               )}
 
@@ -477,7 +521,7 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
                         prev.map((r) => (r.id === route.id ? { ...r, name: e.target.value } : r))
                       )
                     }
-                    className="font-extrabold text-gray-800 text-base bg-transparent border-b-2 border-transparent hover:border-gray-200 focus:border-blue-500 outline-none w-full py-1 transition-colors"
+                    className="font-extrabold text-gray-800 text-base bg-transparent border border-transparent hover:border-gray-200 focus:border-blue-500 rounded-lg outline-none w-full px-2 py-1 transition-colors"
                     placeholder="VD: Tuyến 1..."
                   />
                   {route.name.trim() && getRouteCOD(route.name) > 0 && (

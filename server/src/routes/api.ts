@@ -49,6 +49,25 @@ router.post('/auth/login', loginRateLimiter, async (req, res) => {
   }
 });
 
+router.get('/auth/me', async (req, res) => {
+  const authUser = extractAuthUser(req);
+  if (!authUser || authUser.role === 'LEGACY_SHARED') {
+    return res.status(401).json({ error: 'Chưa đăng nhập' });
+  }
+  try {
+    const dbUser = await userService.getUserById(authUser.id);
+    if (!dbUser) {
+      return res.status(401).json({ error: 'Tài khoản không còn tồn tại trên hệ thống' });
+    }
+    if (dbUser.status !== 'ACTIVE') {
+      return res.status(403).json({ error: 'Tài khoản của bạn đã bị khóa bởi Quản trị viên' });
+    }
+    res.json(dbUser);
+  } catch (error) {
+    res.status(500).json({ error: 'Lỗi kiểm tra phiên đăng nhập' });
+  }
+});
+
 router.get('/users', async (req, res) => {
   try {
     const users = await userService.getAllUsers();
@@ -79,9 +98,10 @@ router.post('/users/drivers', async (req, res) => {
   try {
     const driver = await userService.createDriver({ username, password, fullName, phone, role });
     res.status(201).json(driver);
-  } catch (error) {
+  } catch (error: any) {
     console.error('Create driver error:', error);
-    res.status(500).json({ error: 'Failed to create driver' });
+    const status = error.message && error.message.includes('đã tồn tại') ? 400 : 500;
+    res.status(status).json({ error: error.message || 'Failed to create driver' });
   }
 });
 
@@ -240,6 +260,25 @@ router.put('/orders/:id/status', async (req, res) => {
   } catch (error: any) {
     console.error('Update status error:', error);
     res.status(500).json({ error: error.message || 'Failed to update order status' });
+  }
+});
+
+router.post('/orders/:id/claim', async (req, res) => {
+  const { id } = req.params;
+  const { driverId, driverName } = req.body;
+  if (!driverId) {
+    return res.status(400).json({ error: 'Thiếu thông tin tài xế nhận đơn' });
+  }
+  try {
+    const dbUser = await userService.getUserById(driverId);
+    if (dbUser && dbUser.status !== 'ACTIVE') {
+      return res.status(403).json({ error: 'Tài khoản đã bị khóa, không thể nhận đơn.' });
+    }
+    const updated = await orderService.claimOrder(id, driverId, driverName || dbUser?.fullName || 'Tài xế');
+    res.json(updated);
+  } catch (error: any) {
+    const status = error.statusCode || 500;
+    res.status(status).json({ error: error.message || 'Không thể nhận đơn hàng' });
   }
 });
 

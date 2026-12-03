@@ -2,6 +2,31 @@ import { query } from '../config/db';
 import { syncToGoogleSheetAsync } from './googleSyncService';
 import { hashPassword, verifyPassword, signToken, saveBase64ImageIfPresent } from '../utils/security';
 
+export const formatVNDateTime = (input?: Date | string | number): string => {
+  const d = input ? new Date(input) : new Date();
+  if (isNaN(d.getTime())) return '';
+  return d.toLocaleString('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric'
+  });
+};
+
+export const formatVNDateOnly = (input?: Date | string | number): string => {
+  const d = input ? new Date(input) : new Date();
+  if (isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric'
+  });
+};
+
 // ==========================================================
 // 1. ORDERS SERVICE
 // ==========================================================
@@ -346,12 +371,26 @@ export const orderService = {
       values.push(data.location.lng);
     }
     if (data.orderValue !== undefined) {
+      const numOrderVal = Number(data.orderValue) || 0;
       fields.push(`total_amount = $${idx++}`);
-      values.push(Number(data.orderValue) || 0);
+      values.push(numOrderVal);
+      // Nếu không truyền codAmount riêng và đơn chưa hoàn tất, đồng bộ cod_amount theo giá trị đơn mới
+      if (data.codAmount === undefined && data.status !== 'DELIVERED') {
+        fields.push(`cod_amount = $${idx++}`);
+        values.push(numOrderVal);
+      }
     }
     if (data.codAmount !== undefined) {
       fields.push(`cod_amount = $${idx++}`);
       values.push(Number(data.codAmount) || 0);
+    }
+    if (data.paymentMethod !== undefined) {
+      fields.push(`payment_method = $${idx++}`);
+      values.push(data.paymentMethod);
+    }
+    if (data.isSettled !== undefined) {
+      fields.push(`is_settled = $${idx++}`);
+      values.push(Boolean(data.isSettled));
     }
     if (data.items !== undefined || data.itemsString !== undefined) {
       const summary =
@@ -406,6 +445,40 @@ export const orderService = {
       throw new Error(`Order ${id} not found`);
     }
 
+    const updated = mapOrderToFrontend(res.rows[0]);
+    syncToGoogleSheetAsync('saveOrder', updated);
+    return updated;
+  },
+
+  async claimOrder(id: string, driverId: string, driverName: string) {
+    const existing = await query('SELECT id, driver_id, driver_name, status FROM orders WHERE id = $1', [id]);
+    if (existing.rows.length === 0) {
+      throw new Error('Không tìm thấy đơn hàng');
+    }
+    const row = existing.rows[0];
+    if (
+      row.driver_id &&
+      row.driver_id !== '' &&
+      row.driver_id !== 'unknown' &&
+      row.driver_id !== 'Chưa gán' &&
+      row.driver_id !== driverId
+    ) {
+      const conflictErr: any = new Error(
+        `Đơn hàng này vừa được tài xế ${row.driver_name || row.driver_id} nhận trước đó!`
+      );
+      conflictErr.statusCode = 409;
+      throw conflictErr;
+    }
+
+    const res = await query(
+      `
+      UPDATE orders 
+      SET driver_id = $2, driver_name = $3, status = 'ASSIGNED', updated_at = NOW()
+      WHERE id = $1
+      RETURNING *
+    `,
+      [id, driverId, driverName]
+    );
     const updated = mapOrderToFrontend(res.rows[0]);
     syncToGoogleSheetAsync('saveOrder', updated);
     return updated;
@@ -525,6 +598,23 @@ export const userService = {
     };
   },
 
+  async getUserById(id: string) {
+    const res = await query(
+      'SELECT id, username, full_name, phone, role, status FROM users WHERE id = $1',
+      [id]
+    );
+    if (res.rows.length === 0) return null;
+    const u = res.rows[0];
+    return {
+      id: u.id,
+      username: u.username,
+      fullName: u.full_name,
+      phone: u.phone || '',
+      role: u.role,
+      status: u.status
+    };
+  },
+
   async getAllUsers() {
     const res = await query(
       'SELECT id, username, full_name, phone, role, status, created_at FROM users ORDER BY role ASC, full_name ASC'
@@ -561,6 +651,12 @@ export const userService = {
     phone?: string;
     role?: string;
   }) {
+    const cleanUsername = data.username.trim();
+    const existing = await query('SELECT id FROM users WHERE LOWER(username) = LOWER($1)', [cleanUsername]);
+    if (existing.rows.length > 0) {
+      throw new Error(`Tên đăng nhập "${cleanUsername}" đã tồn tại, vui lòng chọn tên khác!`);
+    }
+
     const id = `U${Date.now()}`;
     const rawPassword = (data.password || '12345').trim();
     const hashed = hashPassword(rawPassword);
@@ -570,16 +666,9 @@ export const userService = {
       `
       INSERT INTO users (id, username, password_hash, full_name, phone, role, status)
       VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE')
-      ON CONFLICT (username) DO UPDATE SET
-        password_hash = EXCLUDED.password_hash,
-        full_name = EXCLUDED.full_name,
-        phone = EXCLUDED.phone,
-        role = EXCLUDED.role,
-        status = 'ACTIVE',
-        updated_at = NOW()
       RETURNING id, username, full_name, phone, role, status
     `,
-      [id, data.username.trim(), hashed, data.fullName.trim(), data.phone || '', role]
+      [id, cleanUsername, hashed, data.fullName.trim(), data.phone || '', role]
     );
 
     const user = {
@@ -815,7 +904,7 @@ export const shiftReportService = {
       rawStatus: r.status,
       confirmedBy: r.confirmed_by,
       confirmedAt: r.confirmed_at,
-      timestamp: r.created_at ? new Date(r.created_at).toLocaleString('vi-VN') : '',
+      timestamp: r.created_at ? formatVNDateTime(r.created_at) : '',
       createdAt: r.created_at
     }));
   },
@@ -883,7 +972,7 @@ export const shiftReportService = {
     syncToGoogleSheetAsync('saveShiftReport', {
       ...data,
       id,
-      timestamp: new Date().toLocaleString('vi-VN')
+      timestamp: formatVNDateTime()
     });
 
     return res.rows[0];
@@ -921,7 +1010,7 @@ export const expenseService = {
       image: e.image_url || '',
       accountantName: e.accountant_name || '',
       createdBy: e.accountant_name || 'Kế toán',
-      timestamp: e.created_at ? new Date(e.created_at).toLocaleString('vi-VN') : '',
+      timestamp: e.created_at ? formatVNDateTime(e.created_at) : '',
       createdAt: e.created_at
     }));
   },
@@ -968,6 +1057,7 @@ export const expenseService = {
     const res = await query('SELECT * FROM daily_summaries ORDER BY created_at DESC LIMIT 90');
     return res.rows.map((s) => ({
       id: s.id,
+      date: s.report_date,
       reportDate: s.report_date,
       previousBalance: parseFloat(s.previous_balance || 0),
       totalThu: parseFloat(s.total_thu || 0),
@@ -981,13 +1071,19 @@ export const expenseService = {
 
   async saveDailySummary(data: {
     reportDate?: string;
+    date?: string;
     previousBalance: number;
     totalThu: number;
     totalChi: number;
     currentBalance: number;
     accountantName: string;
   }) {
-    const reportDate = data.reportDate || new Date().toLocaleDateString('vi-VN');
+    const rawDate = (data.reportDate || data.date || formatVNDateOnly()).trim();
+    const parts = rawDate.split('/');
+    const reportDate =
+      parts.length === 3
+        ? `${parts[0].padStart(2, '0')}/${parts[1].padStart(2, '0')}/${parts[2]}`
+        : rawDate;
     const id = `SUM-${reportDate.replace(/\D/g, '') || Date.now()}`;
 
     const res = await query(
@@ -1016,7 +1112,7 @@ export const expenseService = {
     );
 
     syncToGoogleSheetAsync('saveDailySummary', {
-      date: new Date().toLocaleString('vi-VN'),
+      date: formatVNDateTime(),
       previousBalance: data.previousBalance,
       totalThu: data.totalThu,
       totalChi: data.totalChi,

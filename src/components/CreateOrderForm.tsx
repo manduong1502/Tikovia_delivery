@@ -290,8 +290,40 @@ const CreateOrderForm: React.FC<CreateOrderFormProps> = ({ onSubmit, onCancel, c
     setOrderQueue((prev) => prev.filter((item) => item.tempId !== tempId));
   };
 
+  const incrementRouteTitle = (current: string) => {
+    const match = current.match(/^(.*tuyến\s*)(\d+)(.*)$/i);
+    if (match) {
+      return `${match[1]}${parseInt(match[2], 10) + 1}${match[3]}`;
+    }
+    return current;
+  };
+
   const handleSubmitAll = async () => {
     if (isSubmittingRef.current || isLoading) return;
+
+    const hasDraftInForm = Boolean(customerName.trim() || address.trim() || orderValue.trim());
+
+    if (orderQueue.length === 0) {
+      if (formRef.current && !formRef.current.checkValidity()) {
+        formRef.current.reportValidity();
+        return;
+      }
+      if (!customerName || !address) return;
+      if (!orderImage && !isManager) {
+        alert('Bắt buộc: Vui lòng chụp/tải ảnh đơn hàng trước khi lưu!');
+        return;
+      }
+    } else if (hasDraftInForm) {
+      // Người dùng đã xếp hàng chờ các đơn trước, và đang nhập dở đơn cuối trên form rồi bấm thẳng "Lưu Tuyến"
+      if (!customerName.trim() || !address.trim() || !orderValue.trim()) {
+        alert('Bạn đang nhập dở một đơn hàng trên biểu mẫu. Vui lòng điền đủ Tên KH, Địa chỉ, COD (hoặc xóa trắng ô nhập) trước khi Lưu Tuyến!');
+        return;
+      }
+      if (!orderImage && !isManager) {
+        alert('Bắt buộc: Đơn hàng đang nhập trên biểu mẫu chưa có ảnh hóa đơn!');
+        return;
+      }
+    }
 
     const finalRouteId = routeName.trim() || 'Tuyến 1';
     const assignedDriverObj = isManager
@@ -300,48 +332,33 @@ const CreateOrderForm: React.FC<CreateOrderFormProps> = ({ onSubmit, onCancel, c
       ? currentUser
       : undefined;
 
-    const numOrders = orderQueue.length > 0 ? orderQueue.length : 1;
-    const confirmMsg = `Bạn đang chuẩn bị lưu ${finalRouteId} gồm ${numOrders} đơn hàng.\n\nBấm [OK] để Lưu Tuyến.\nBấm [Hủy] nếu bạn muốn Xếp thêm đơn vào hàng chờ trước khi lưu.`;
-    if (!window.confirm(confirmMsg)) {
-      return;
+    const itemsToSubmit: QueuedOrder[] = [...orderQueue].reverse();
+    if (hasDraftInForm && customerName.trim() && address.trim()) {
+      itemsToSubmit.push({
+        tempId: Date.now(),
+        customerName: customerName.trim(),
+        customerPhone: customerPhone.trim(),
+        address: address.trim(),
+        itemsString,
+        orderValue: parseInt(orderValue.toString().replace(/\D/g, ''), 10) || 0,
+        orderValueDisplay: orderValue.toString(),
+        location: selectedLocation,
+        orderImage,
+        note
+      });
     }
 
-    if (orderQueue.length === 0 && customerName && address) {
-      if (!orderImage && !isManager) {
-        alert('Bắt buộc: Vui lòng chụp/tải ảnh đơn hàng trước khi lưu!');
-        return;
-      }
-      isSubmittingRef.current = true;
-      setIsLoading(true);
-      try {
-        await onSubmit({
-          customerName,
-          customerPhone,
-          address,
-          orderValue: parseInt(orderValue.toString().replace(/\D/g, ''), 10) || 0,
-          itemsString,
-          location: selectedLocation,
-          orderImage,
-          note,
-          routeId: finalRouteId,
-          driverId: assignedDriverObj?.id || '',
-          driverName: assignedDriverObj?.fullName || ''
-        });
-        resetFormInput();
-        setSuccessMsg('Đã lưu đơn hàng tuyến mới!');
-      } catch (e) {
-        console.error(e);
-      } finally {
-        setIsLoading(false);
-        isSubmittingRef.current = false;
-      }
+    if (itemsToSubmit.length === 0) return;
+
+    const confirmMsg = `Bạn đang chuẩn bị lưu ${finalRouteId} gồm ${itemsToSubmit.length} đơn hàng.\n\nBấm [OK] để Lưu Tuyến.\nBấm [Hủy] nếu bạn muốn Xếp thêm đơn vào hàng chờ trước khi lưu.`;
+    if (!window.confirm(confirmMsg)) {
       return;
     }
 
     isSubmittingRef.current = true;
     setIsLoading(true);
     try {
-      for (const item of orderQueue) {
+      for (const item of itemsToSubmit) {
         await onSubmit({
           customerName: item.customerName,
           customerPhone: item.customerPhone,
@@ -357,7 +374,13 @@ const CreateOrderForm: React.FC<CreateOrderFormProps> = ({ onSubmit, onCancel, c
         });
       }
       setOrderQueue([]);
-      setSuccessMsg(`Đã tạo Tuyến gồm ${orderQueue.length} đơn!`);
+      resetFormInput();
+      setRouteName((prev) => incrementRouteTitle(prev));
+      setSuccessMsg(
+        itemsToSubmit.length > 1
+          ? `Đã tạo ${finalRouteId} gồm ${itemsToSubmit.length} đơn!`
+          : 'Đã lưu đơn hàng tuyến mới!'
+      );
     } catch (e) {
       console.error('Batch submit failed', e);
     } finally {
@@ -397,25 +420,27 @@ const CreateOrderForm: React.FC<CreateOrderFormProps> = ({ onSubmit, onCancel, c
         </div>
       )}
 
-      <div className="bg-white pt-9 p-4 shadow-sm flex items-center justify-between sticky top-0 z-10 border-b border-gray-100 flex-none">
-        <button onClick={onCancel} className="text-gray-500 font-medium px-4 py-2 bg-gray-100 rounded-full">
-          Đóng
-        </button>
-        <h1 className="font-bold text-gray-800">
-          {orderQueue.length > 0 ? `Tuyến chờ (${orderQueue.length} đơn)` : 'Tạo tuyến / Đơn mới'}
-        </h1>
-        <div className="w-8"></div>
+      <div className="bg-white safe-top-header px-4 pb-3.5 z-10 border-b border-slate-200/80 flex-none">
+        <div className="max-w-2xl mx-auto w-full flex items-center justify-between">
+          <button onClick={onCancel} className="text-slate-700 text-sm font-semibold px-4 py-1.5 bg-slate-100 hover:bg-slate-200 rounded-full transition-colors">
+            Đóng
+          </button>
+          <h1 className="font-bold text-base text-slate-900">
+            {orderQueue.length > 0 ? `Tuyến chờ (${orderQueue.length} đơn)` : 'Tạo tuyến / Đơn mới'}
+          </h1>
+          <div className="w-14"></div>
+        </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto no-scrollbar">
-        <div className="p-4 space-y-6">
+      <div className="flex-1 overflow-y-auto no-scrollbar bg-slate-50">
+        <div className="max-w-2xl mx-auto w-full p-4 space-y-5">
           <form
             ref={formRef}
-            className="bg-white p-5 rounded-2xl shadow-sm border border-gray-100 space-y-4"
+            className="bg-white p-5 rounded-2xl border border-slate-200/80 space-y-4"
             onSubmit={(e) => e.preventDefault()}
           >
-            <div className="flex items-center justify-between mb-2">
-              <h3 className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">
+            <div className="flex items-center justify-between mb-1">
+              <h3 className="text-xs font-semibold text-slate-500">
                 Hình ảnh & Thông tin đơn
               </h3>
               <div className="flex gap-2">
@@ -726,28 +751,32 @@ const CreateOrderForm: React.FC<CreateOrderFormProps> = ({ onSubmit, onCancel, c
         </div>
       </div>
 
-      <div className="p-4 border-t border-gray-100 pb-safe bg-white flex-none shadow-[0_-4px_10px_rgba(0,0,0,0.02)]">
-        <button
-          type="button"
-          onClick={handleSubmitAll}
-          disabled={isLoading || (orderQueue.length === 0 && (!customerName || !address))}
-          className={`w-full py-4 rounded-2xl font-bold text-white shadow-xl flex items-center justify-center gap-2 transition-all ${
-            isLoading || (orderQueue.length === 0 && !customerName)
-              ? 'bg-gray-300 cursor-not-allowed shadow-none'
-              : 'bg-blue-600 hover:bg-blue-700 active:scale-95 shadow-blue-200'
-          }`}
-        >
-          {isLoading ? (
-            <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
-          ) : (
-            <>
-              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-              </svg>
-              {orderQueue.length > 0 ? `Lưu Tuyến (${orderQueue.length} đơn)` : 'Lưu đơn này'}
-            </>
-          )}
-        </button>
+      <div className="p-4 border-t border-slate-200/80 pb-safe bg-white flex-none">
+        <div className="max-w-2xl mx-auto w-full">
+          <button
+            type="button"
+            onClick={handleSubmitAll}
+            disabled={isLoading || (orderQueue.length === 0 && (!customerName || !address))}
+            className={`w-full py-3.5 rounded-xl font-semibold text-sm text-white flex items-center justify-center gap-2 transition-colors tabular-nums ${
+              isLoading || (orderQueue.length === 0 && !customerName)
+                ? 'bg-slate-300 cursor-not-allowed'
+                : 'bg-blue-600 hover:bg-blue-700 active:scale-[0.99]'
+            }`}
+          >
+            {isLoading ? (
+              <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
+            ) : (
+              <>
+                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                </svg>
+                {orderQueue.length > 0
+                  ? `Lưu Tuyến (${orderQueue.length + (customerName.trim() && address.trim() ? 1 : 0)} đơn)`
+                  : 'Lưu đơn này'}
+              </>
+            )}
+          </button>
+        </div>
       </div>
     </div>
   );

@@ -13,6 +13,7 @@ services:
     volumes:
       - tiko-uploads:/app/uploads
     environment:
+      - TZ=Asia/Ho_Chi_Minh
       - PORT=4003
       - DB_HOST=${DB_HOST:-host.docker.internal}
       - DB_PORT=${DB_PORT:-5433}

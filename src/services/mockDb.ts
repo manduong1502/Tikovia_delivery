@@ -209,6 +209,36 @@ export const updateOrder = async (updatedOrder: Order): Promise<Order> => {
   return updatedOrder;
 };
 
+export const claimOrderByDriver = async (
+  orderId: string,
+  driverId: string,
+  driverName: string
+): Promise<Order> => {
+  if (isServerMode()) {
+    const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/orders/${encodeURIComponent(orderId)}/claim`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ driverId, driverName })
+    });
+    if (res.status === 409 || res.status === 403) {
+      const errBody = await res.json().catch(() => ({}));
+      const conflictErr: any = new Error(errBody.error || 'Đơn hàng này đã được tài xế khác nhận!');
+      conflictErr.status = res.status;
+      throw conflictErr;
+    }
+    if (res.ok) {
+      const updated = await res.json();
+      localOrders = localOrders.map((o) => (o.id === orderId ? updated : o));
+      saveLocalOrders();
+      return updated;
+    }
+  }
+  const existing = localOrders.find((o) => o.id === orderId);
+  if (!existing) throw new Error('Không tìm thấy đơn hàng');
+  const fallbackUpdated: Order = { ...existing, driverId, driverName, status: OrderStatus.ASSIGNED };
+  return updateOrder(fallbackUpdated);
+};
+
 export const assignOrderToDriver = async (
   orderId: string,
   driverId: string | null,
