@@ -1,5 +1,6 @@
 import { GeoLocation } from '../types';
 import { APP_CONFIG, isServerMode } from '../../config';
+import { getAuthHeaders } from './authService';
 
 // Haversine formula to calculate distance in meters
 export const calculateDistance = (
@@ -91,7 +92,7 @@ export const getAddressFromCoordinates = async (lat: number, lng: number): Promi
   // 1. Ưu tiên gọi qua Backend Proxy có Cache PostgreSQL
   if (isServerMode()) {
     try {
-      const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/geo/reverse?lat=${lat}&lng=${lng}`);
+      const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/geo/reverse?lat=${lat}&lng=${lng}`, { headers: getAuthHeaders() });
       if (res.ok) {
         const data = await res.json();
         if (data && data.display_name) {
@@ -132,7 +133,7 @@ export const searchAddressSuggestions = async (query: string): Promise<any[]> =>
 
   if (isServerMode()) {
     try {
-      const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/geo/search?q=${encodeURIComponent(query.trim())}`);
+      const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/geo/search?q=${encodeURIComponent(query.trim())}`, { headers: getAuthHeaders() });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data) && data.length > 0) return data;

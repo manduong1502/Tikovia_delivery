@@ -112,9 +112,13 @@ CREATE TABLE IF NOT EXISTS shift_reports (
 
 ALTER TABLE shift_reports ADD COLUMN IF NOT EXISTS order_ids JSONB DEFAULT '[]'::jsonb;
 ALTER TABLE shift_reports ADD COLUMN IF NOT EXISTS route_breakdown JSONB DEFAULT '[]'::jsonb;
+-- Tách tiền mặt (tài xế cầm về nộp) và CK/QR (đã vào tài khoản công ty). NULL = báo cáo cũ chưa tách
+ALTER TABLE shift_reports ADD COLUMN IF NOT EXISTS total_cash NUMERIC(15, 2);
+ALTER TABLE shift_reports ADD COLUMN IF NOT EXISTS total_bank NUMERIC(15, 2);
 
 CREATE INDEX IF NOT EXISTS idx_shift_reports_created_at ON shift_reports(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_shift_reports_driver_username ON shift_reports(driver_username);
+CREATE INDEX IF NOT EXISTS idx_orders_shift_report_id ON orders(shift_report_id);
 
 -- 6. BẢNG EXPENSES (Khoản chi phát sinh kế toán)
 CREATE TABLE IF NOT EXISTS expenses (
@@ -142,6 +146,8 @@ CREATE TABLE IF NOT EXISTS daily_summaries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_daily_summaries_created_at ON daily_summaries(created_at DESC);
+-- 1 = sổ tính theo công thức cũ, 2 = chỉ cộng tiền mặt của báo cáo đã xác nhận
+ALTER TABLE daily_summaries ADD COLUMN IF NOT EXISTS calc_version INT DEFAULT 1;
 
 -- 8. BẢNG GEO_CACHE (Cache tọa độ & địa chỉ giúp tăng tốc và tránh bị Nominatim chặn)
 CREATE TABLE IF NOT EXISTS geo_cache (

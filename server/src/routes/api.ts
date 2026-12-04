@@ -11,10 +11,21 @@ import {
   loginRateLimiter,
   recordLoginFailure,
   clearLoginFailures,
-  extractAuthUser
+  extractAuthUser,
+  requireAuth,
+  requireRoles,
+  registerUserLookup
 } from '../utils/security';
 
 export const router = Router();
+
+// Tra cứu tài khoản trong DB cho mỗi request (khóa / xóa / đổi vai trò có hiệu lực ngay)
+registerUserLookup((id: string) => userService.getUserById(id));
+
+const MANAGER = 'MANAGER';
+const ACCOUNTANT = 'ACCOUNTANT';
+const DRIVER = 'DRIVER';
+const currentUser = (req: any) => req.user as { id: string; username: string; fullName?: string; role: string };
 
 // ==========================================================
 // 1. HEALTH CHECK
@@ -49,18 +60,17 @@ router.post('/auth/login', loginRateLimiter, async (req, res) => {
   }
 });
 
+// ==========================================================
+// TỪ ĐÂY TRỞ XUỐNG: BẮT BUỘC ĐĂNG NHẬP (JWT hợp lệ + tài khoản còn hoạt động)
+// ==========================================================
+router.use(requireAuth);
+
 router.get('/auth/me', async (req, res) => {
-  const authUser = extractAuthUser(req);
-  if (!authUser || authUser.role === 'LEGACY_SHARED') {
-    return res.status(401).json({ error: 'Chưa đăng nhập' });
-  }
+  const authUser = currentUser(req);
   try {
     const dbUser = await userService.getUserById(authUser.id);
     if (!dbUser) {
       return res.status(401).json({ error: 'Tài khoản không còn tồn tại trên hệ thống' });
-    }
-    if (dbUser.status !== 'ACTIVE') {
-      return res.status(403).json({ error: 'Tài khoản của bạn đã bị khóa bởi Quản trị viên' });
     }
     res.json(dbUser);
   } catch (error) {
@@ -68,7 +78,7 @@ router.get('/auth/me', async (req, res) => {
   }
 });
 
-router.get('/users', async (req, res) => {
+router.get('/users', requireRoles(MANAGER), async (req, res) => {
   try {
     const users = await userService.getAllUsers();
     res.json(users);
@@ -78,7 +88,7 @@ router.get('/users', async (req, res) => {
   }
 });
 
-router.get('/users/drivers', async (req, res) => {
+router.get('/users/drivers', requireRoles(MANAGER, ACCOUNTANT), async (req, res) => {
   const includeInactive = req.query.all === 'true';
   try {
     const drivers = await userService.getDrivers(includeInactive);
@@ -89,7 +99,7 @@ router.get('/users/drivers', async (req, res) => {
   }
 });
 
-router.post('/users/drivers', async (req, res) => {
+router.post('/users/drivers', requireRoles(MANAGER), async (req, res) => {
   const { username, password, fullName, phone, role } = req.body;
   if (!username || !fullName) {
     return res.status(400).json({ error: 'Username and fullName are required' });
@@ -105,9 +115,17 @@ router.post('/users/drivers', async (req, res) => {
   }
 });
 
-router.put('/users/:id', async (req, res) => {
+router.put('/users/:id', requireRoles(MANAGER), async (req, res) => {
   const { id } = req.params;
   const { fullName, phone, password, status, role } = req.body;
+  // Không cho quản lý tự khóa / tự hạ quyền chính mình (tránh mất quyền quản trị)
+  const me = currentUser(req);
+  if (id === me.id && ((status !== undefined && status !== 'ACTIVE') || (role !== undefined && role !== MANAGER))) {
+    return res.status(400).json({ error: 'Không thể tự khóa hoặc tự hạ quyền tài khoản đang đăng nhập.' });
+  }
+  if (id === 'admin-1' && ((status !== undefined && status !== 'ACTIVE') || (role !== undefined && role !== MANAGER))) {
+    return res.status(400).json({ error: 'Không thể khóa hoặc hạ quyền tài khoản Quản trị viên gốc.' });
+  }
   try {
     const updated = await userService.updateUser(id, { fullName, phone, password, status, role });
     res.json(updated);
@@ -117,8 +135,11 @@ router.put('/users/:id', async (req, res) => {
   }
 });
 
-router.delete('/users/:id', async (req, res) => {
+router.delete('/users/:id', requireRoles(MANAGER), async (req, res) => {
   const { id } = req.params;
+  if (id === currentUser(req).id) {
+    return res.status(400).json({ error: 'Không thể tự xóa tài khoản đang đăng nhập.' });
+  }
   try {
     const result = await userService.deleteUser(id);
     res.json(result);
@@ -156,7 +177,7 @@ router.post('/customers', async (req, res) => {
   }
 });
 
-router.delete('/customers/:id', async (req, res) => {
+router.delete('/customers/:id', requireRoles(MANAGER), async (req, res) => {
   const { id } = req.params;
   try {
     const result = await customerService.deleteCustomer(id);
@@ -186,24 +207,41 @@ router.get('/customers/search', async (req, res) => {
 // 4. ORDERS
 // ==========================================================
 router.get('/orders', async (req, res) => {
-  const driverId = req.query.driverId as string;
+  const me = currentUser(req);
   try {
-    if (driverId) {
-      const orders = await orderService.getOrdersByDriver(driverId);
-      res.json(orders);
-    } else {
-      const orders = await orderService.getAllOrders();
-      res.json(orders);
+    // Tài xế chỉ nhận về đơn của chính mình + đơn chưa ai nhận (không tải đơn của tài xế khác về máy)
+    if (me.role === DRIVER) {
+      const orders = await orderService.getOrdersByDriver(me.id);
+      return res.json(orders);
     }
+    const orders = await orderService.getAllOrders();
+    res.json(orders);
   } catch (error) {
     console.error('Get orders error:', error);
     res.status(500).json({ error: 'Failed to fetch orders' });
   }
 });
 
-router.post('/orders', async (req, res) => {
+router.post('/orders', requireRoles(MANAGER, DRIVER), async (req, res) => {
+  const me = currentUser(req);
   try {
-    const created = await orderService.createOrder(req.body);
+    const payload = { ...req.body };
+    if (me.role === DRIVER) {
+      // Tài xế tạo đơn thì đơn thuộc về chính tài xế đó
+      payload.driverId = me.id;
+      payload.driverName = me.fullName || payload.driverName;
+      // Không cho ghi đè đơn đã tồn tại của người khác / đơn đã giao xong qua cơ chế upsert theo mã đơn
+      if (payload.id) {
+        const existing = await orderService.getOrderBrief(String(payload.id));
+        if (
+          existing &&
+          (existing.driver_id !== me.id || existing.status === 'DELIVERED' || existing.status === 'CANCELED' || existing.is_settled)
+        ) {
+          return res.status(403).json({ error: 'Không thể ghi đè đơn hàng này.' });
+        }
+      }
+    }
+    const created = await orderService.createOrder(payload);
     res.status(201).json(created);
   } catch (error) {
     console.error('Create order error:', error);
@@ -211,7 +249,7 @@ router.post('/orders', async (req, res) => {
   }
 });
 
-router.put('/orders/:id', async (req, res) => {
+router.put('/orders/:id', requireRoles(MANAGER), async (req, res) => {
   const { id } = req.params;
   try {
     const updated = await orderService.updateOrderFull(id, req.body);
@@ -222,8 +260,11 @@ router.put('/orders/:id', async (req, res) => {
   }
 });
 
-router.put('/orders/:id/status', async (req, res) => {
+const DRIVER_ALLOWED_STATUSES = new Set(['ASSIGNED', 'DELIVERING', 'ARRIVED', 'DELIVERED', 'CANCELED']);
+
+router.put('/orders/:id/status', requireRoles(MANAGER, DRIVER), async (req, res) => {
   const { id } = req.params;
+  const me = currentUser(req);
   const {
     status,
     podImageUrl,
@@ -234,13 +275,34 @@ router.put('/orders/:id/status', async (req, res) => {
     codAmount,
     paymentMethod,
     cancelReason,
-    isSettled,
     completedAtFormatted,
-    overtimeString,
-    driverId,
-    driverName
+    overtimeString
   } = req.body;
+  let { driverId, driverName } = req.body;
   try {
+    if (me.role === DRIVER) {
+      if (!DRIVER_ALLOWED_STATUSES.has(String(status))) {
+        return res.status(400).json({ error: 'Trạng thái không hợp lệ' });
+      }
+      const existing = await orderService.getOrderBrief(id);
+      if (!existing) {
+        return res.status(404).json({ error: 'Không tìm thấy đơn hàng' });
+      }
+      if (existing.is_settled) {
+        return res.status(409).json({ error: 'Đơn này đã nộp tiền chốt ca, không thể thay đổi. Liên hệ Quản lý nếu cần sửa.' });
+      }
+      const unassigned = !existing.driver_id || existing.driver_id === '' || existing.driver_id === 'unknown';
+      if (unassigned) {
+        // Đơn chưa ai nhận: nhận đơn trước (có kiểm tra tranh chấp) rồi mới cập nhật
+        await orderService.claimOrder(id, me.id, me.fullName || 'Tài xế');
+      } else if (existing.driver_id !== me.id) {
+        return res.status(403).json({ error: 'Đơn hàng này đang do tài xế khác phụ trách.' });
+      }
+      // Tài xế không được tự chuyển đơn sang người khác
+      driverId = undefined;
+      driverName = undefined;
+    }
+
     const updated = await orderService.updateStatus(id, status, {
       podImageUrl,
       podSignature,
@@ -250,7 +312,6 @@ router.put('/orders/:id/status', async (req, res) => {
       codAmount,
       paymentMethod,
       cancelReason,
-      isSettled,
       completedAtFormatted,
       overtimeString,
       driverId,
@@ -259,22 +320,17 @@ router.put('/orders/:id/status', async (req, res) => {
     res.json(updated);
   } catch (error: any) {
     console.error('Update status error:', error);
-    res.status(500).json({ error: error.message || 'Failed to update order status' });
+    const code = error.statusCode || 500;
+    res.status(code).json({ error: error.message || 'Failed to update order status' });
   }
 });
 
-router.post('/orders/:id/claim', async (req, res) => {
+router.post('/orders/:id/claim', requireRoles(DRIVER), async (req, res) => {
   const { id } = req.params;
-  const { driverId, driverName } = req.body;
-  if (!driverId) {
-    return res.status(400).json({ error: 'Thiếu thông tin tài xế nhận đơn' });
-  }
+  const me = currentUser(req);
   try {
-    const dbUser = await userService.getUserById(driverId);
-    if (dbUser && dbUser.status !== 'ACTIVE') {
-      return res.status(403).json({ error: 'Tài khoản đã bị khóa, không thể nhận đơn.' });
-    }
-    const updated = await orderService.claimOrder(id, driverId, driverName || dbUser?.fullName || 'Tài xế');
+    // Nhận đơn luôn dưới tên tài khoản đang đăng nhập (không tin driverId do điện thoại gửi lên)
+    const updated = await orderService.claimOrder(id, me.id, me.fullName || 'Tài xế');
     res.json(updated);
   } catch (error: any) {
     const status = error.statusCode || 500;
@@ -282,7 +338,7 @@ router.post('/orders/:id/claim', async (req, res) => {
   }
 });
 
-router.put('/orders/:id/assign', async (req, res) => {
+router.put('/orders/:id/assign', requireRoles(MANAGER), async (req, res) => {
   const { id } = req.params;
   const { driverId, driverName } = req.body;
   try {
@@ -296,13 +352,12 @@ router.put('/orders/:id/assign', async (req, res) => {
 
 router.delete('/orders/:id', async (req, res) => {
   const { id } = req.params;
+  if (currentUser(req).role !== MANAGER) {
+    return res.status(403).json({
+      error: 'Chỉ Quản lý được xóa vĩnh viễn đơn hàng. Tài xế vui lòng chọn Báo sự cố / Hủy đơn.'
+    });
+  }
   try {
-    const authUser = extractAuthUser(req);
-    if (authUser && authUser.role === 'DRIVER') {
-      return res.status(403).json({
-        error: 'Tài xế không được phép xóa vĩnh viễn đơn hàng. Vui lòng chọn Báo sự cố / Hủy đơn.'
-      });
-    }
     const result = await orderService.deleteOrder(id);
     res.json(result);
   } catch (error) {
@@ -314,11 +369,14 @@ router.delete('/orders/:id', async (req, res) => {
 // ==========================================================
 // 5. GPS TRACKING
 // ==========================================================
-router.post('/tracking/location', async (req, res) => {
-  const { driverId, driverName, lat, lng } = req.body;
-  if (!driverId || lat === undefined || lng === undefined) {
-    return res.status(400).json({ error: 'driverId, lat, and lng are required' });
+router.post('/tracking/location', requireRoles(DRIVER), async (req, res) => {
+  const me = currentUser(req);
+  const { lat, lng } = req.body;
+  if (lat === undefined || lng === undefined) {
+    return res.status(400).json({ error: 'lat and lng are required' });
   }
+  const driverId = me.id;
+  const driverName = me.fullName || '';
 
   try {
     const result = await orderService.updateDriverLocation(driverId, driverName || '', lat, lng);
@@ -329,7 +387,7 @@ router.post('/tracking/location', async (req, res) => {
   }
 });
 
-router.get('/tracking/drivers', async (req, res) => {
+router.get('/tracking/drivers', requireRoles(MANAGER, ACCOUNTANT), async (req, res) => {
   try {
     const locations = await orderService.getDriverLocations();
     res.json(locations);
@@ -343,8 +401,13 @@ router.get('/tracking/drivers', async (req, res) => {
 // 6. SHIFT REPORTS (Chốt ca / Nộp tiền)
 // ==========================================================
 router.get('/shifts', async (req, res) => {
+  const me = currentUser(req);
   try {
-    const reports = await shiftReportService.getAllShiftReports();
+    // Tài xế chỉ xem lịch sử nộp ca của chính mình
+    const reports =
+      me.role === DRIVER
+        ? await shiftReportService.getShiftReportsForDriver(me.id, me.username)
+        : await shiftReportService.getAllShiftReports();
     res.json(reports);
   } catch (error) {
     console.error('Get shift reports error:', error);
@@ -352,34 +415,44 @@ router.get('/shifts', async (req, res) => {
   }
 });
 
-router.post('/shifts', async (req, res) => {
+router.post('/shifts', requireRoles(DRIVER), async (req, res) => {
   try {
-    const report = await shiftReportService.createShiftReport(req.body);
+    const payload = { ...req.body };
+    // Tài xế chỉ được nộp đơn của chính mình (lấy định danh từ token, không tin dữ liệu client gửi)
+    const me = currentUser(req);
+    payload.driverId = me.id;
+    payload.driverUsername = me.username;
+    payload.driverName = me.fullName || payload.driverName;
+    const report = await shiftReportService.createShiftReport(payload);
     res.status(201).json(report);
-  } catch (error) {
+  } catch (error: any) {
     console.error('Create shift report error:', error);
-    res.status(500).json({ error: 'Failed to create shift report' });
+    const status = error.statusCode || 500;
+    res.status(status).json({ error: status === 500 ? 'Failed to create shift report' : error.message });
   }
 });
 
-router.post('/shifts/confirm', async (req, res) => {
-  const { reportId, confirmedBy } = req.body;
+router.post('/shifts/confirm', requireRoles(ACCOUNTANT, MANAGER), async (req, res) => {
+  const { reportId } = req.body;
   if (!reportId) {
     return res.status(400).json({ error: 'reportId is required' });
   }
 
   try {
-    const confirmed = await shiftReportService.confirmShiftReport(reportId, confirmedBy || 'Kế Toán');
+    const confirmed = await shiftReportService.confirmShiftReport(reportId, currentUser(req).fullName || 'Kế Toán');
     res.json(confirmed);
-  } catch (error) {
+  } catch (error: any) {
     console.error('Confirm shift report error:', error);
-    res.status(500).json({ error: 'Failed to confirm shift report' });
+    const status = error.statusCode || 500;
+    res.status(status).json({ error: status === 500 ? 'Failed to confirm shift report' : error.message });
   }
 });
 
 // ==========================================================
-// 7. EXPENSES & DAILY SUMMARIES (Quản lý chi phí & Chốt sổ kế toán)
+// 7. EXPENSES & DAILY SUMMARIES (Quản lý chi phí & Chốt sổ kế toán) — chỉ Kế toán & Quản lý
 // ==========================================================
+router.use(['/expenses', '/summaries'], requireRoles(ACCOUNTANT, MANAGER));
+
 router.get('/expenses', async (req, res) => {
   try {
     const expenses = await expenseService.getAllExpenses();
@@ -391,13 +464,13 @@ router.get('/expenses', async (req, res) => {
 });
 
 router.post('/expenses', async (req, res) => {
-  const { expenses, accountantName } = req.body;
+  const { expenses } = req.body;
   if (!Array.isArray(expenses)) {
     return res.status(400).json({ error: 'expenses must be an array' });
   }
 
   try {
-    const result = await expenseService.saveExpenses(expenses, accountantName || 'Kế Toán');
+    const result = await expenseService.saveExpenses(expenses, currentUser(req).fullName || 'Kế Toán');
     res.json(result);
   } catch (error) {
     console.error('Save expenses error:', error);
@@ -428,7 +501,10 @@ router.get('/summaries', async (req, res) => {
 
 router.post('/summaries', async (req, res) => {
   try {
-    const result = await expenseService.saveDailySummary(req.body);
+    const result = await expenseService.saveDailySummary({
+      ...req.body,
+      accountantName: currentUser(req).fullName || req.body?.accountantName
+    });
     res.json(result);
   } catch (error) {
     console.error('Save daily summary error:', error);
@@ -467,8 +543,10 @@ router.get('/geo/search', async (req, res) => {
 });
 
 // ==========================================================
-// 9. KIOTVIET POS INTEGRATION PROXY
+// 9. KIOTVIET POS INTEGRATION PROXY — chỉ Quản lý
 // ==========================================================
+router.use('/kiotviet', requireRoles(MANAGER));
+
 router.post('/kiotviet/token', async (req, res) => {
   const { client_id, client_secret } = req.body;
   if (!client_id || !client_secret) {

@@ -111,16 +111,23 @@ export const orderService = {
   },
 
   async getOrdersByDriver(driverId: string) {
+    // Đơn của chính tài xế + đơn chưa có ai nhận (đang chờ trên kho). Không trả về đơn của tài xế khác.
     const res = await query(
       `
       SELECT * FROM orders 
-      WHERE driver_id = $1 OR driver_id IS NULL OR driver_id = '' OR status = 'ASSIGNED'
+      WHERE driver_id = $1
+         OR ((driver_id IS NULL OR driver_id = '') AND status NOT IN ('DELIVERED', 'CANCELED'))
       ORDER BY created_at DESC 
-      LIMIT 400
+      LIMIT 500
     `,
       [driverId]
     );
     return res.rows.map(mapOrderToFrontend);
+  },
+
+  async getOrderBrief(id: string) {
+    const res = await query('SELECT id, driver_id, driver_name, status, is_settled FROM orders WHERE id = $1', [id]);
+    return res.rows[0] || null;
   },
 
   async createOrder(orderData: any) {
@@ -302,10 +309,7 @@ export const orderService = {
       fields.push(`cancel_reason = $${idx++}`);
       values.push(podData.cancelReason);
     }
-    if (podData?.isSettled !== undefined) {
-      fields.push(`is_settled = $${idx++}`);
-      values.push(podData.isSettled);
-    }
+    // Cờ is_settled CHỈ được bật qua báo cáo nộp ca (createShiftReport) để tránh app tài xế gửi dữ liệu cũ làm mất trạng thái đã nộp tiền
     if (podData?.completedAtFormatted) {
       fields.push(`completed_at_formatted = $${idx++}`);
       values.push(podData.completedAtFormatted);
@@ -453,9 +457,16 @@ export const orderService = {
   async claimOrder(id: string, driverId: string, driverName: string) {
     const existing = await query('SELECT id, driver_id, driver_name, status FROM orders WHERE id = $1', [id]);
     if (existing.rows.length === 0) {
-      throw new Error('Không tìm thấy đơn hàng');
+      const notFound: any = new Error('Không tìm thấy đơn hàng');
+      notFound.statusCode = 404;
+      throw notFound;
     }
     const row = existing.rows[0];
+    if (row.status === 'DELIVERED' || row.status === 'CANCELED') {
+      const closed: any = new Error('Đơn hàng này đã hoàn tất hoặc đã hủy, không thể nhận.');
+      closed.statusCode = 409;
+      throw closed;
+    }
     if (
       row.driver_id &&
       row.driver_id !== '' &&
@@ -470,15 +481,29 @@ export const orderService = {
       throw conflictErr;
     }
 
+    // Đơn đã là của chính tài xế này: không đổi gì (tránh đưa đơn đang giao về trạng thái "Đã gán")
+    if (row.driver_id === driverId) {
+      const current = await query('SELECT * FROM orders WHERE id = $1', [id]);
+      return mapOrderToFrontend(current.rows[0]);
+    }
+
+    // Cập nhật có điều kiện (nguyên tử): chỉ nhận được nếu đơn VẪN chưa có ai nhận tại thời điểm ghi
     const res = await query(
       `
       UPDATE orders 
       SET driver_id = $2, driver_name = $3, status = 'ASSIGNED', updated_at = NOW()
       WHERE id = $1
+        AND (driver_id IS NULL OR driver_id = '' OR driver_id = 'unknown' OR driver_id = 'Chưa gán')
+        AND status NOT IN ('DELIVERED', 'CANCELED')
       RETURNING *
     `,
       [id, driverId, driverName]
     );
+    if (res.rowCount === 0) {
+      const lost: any = new Error('Đơn hàng này vừa được tài xế khác nhận trước đó!');
+      lost.statusCode = 409;
+      throw lost;
+    }
     const updated = mapOrderToFrontend(res.rows[0]);
     syncToGoogleSheetAsync('saveOrder', updated);
     return updated;
@@ -680,10 +705,9 @@ export const userService = {
       status: res.rows[0].status
     };
 
-    // Dual-sync to Google Sheet
+    // Dual-sync to Google Sheet (KHÔNG gửi mật khẩu sang Google Sheet)
     syncToGoogleSheetAsync('saveUser', {
       username: data.username.trim(),
-      password: rawPassword,
       fullName: data.fullName.trim(),
       role
     });
@@ -878,6 +902,83 @@ export const customerService = {
 // 4. SHIFT REPORTS SERVICE (Chốt ca / Nộp tiền)
 // ==========================================================
 
+const BANK_METHODS = new Set(['TRANSFER', 'BANK_TRANSFER', 'QR', 'VIETQR']);
+export const isBankMethod = (method?: string | null) => BANK_METHODS.has(String(method || '').toUpperCase().trim());
+
+const toNumber = (v: any) => {
+  const n = parseFloat(v);
+  return isNaN(n) ? 0 : n;
+};
+
+/** Tính tổng tiền từ danh sách đơn đã giao (dữ liệu gốc trên PostgreSQL) */
+export const summarizeSettledOrders = (
+  rows: Array<{ route_id?: string; cod_amount?: any; total_amount?: any; payment_method?: string }>
+) => {
+  let totalCOD = 0;
+  let totalCash = 0;
+  let totalBank = 0;
+  let totalOrderValue = 0;
+  const routes = new Map<string, { routeName: string; cod: number; cash: number; bank: number; count: number }>();
+  for (const row of rows) {
+    const cod = toNumber(row.cod_amount);
+    const bank = isBankMethod(row.payment_method);
+    totalCOD += cod;
+    totalOrderValue += toNumber(row.total_amount);
+    if (bank) totalBank += cod;
+    else totalCash += cod;
+    const routeName = String(row.route_id || '').trim() || 'Đơn lẻ / Chưa phân tuyến';
+    const r = routes.get(routeName) || { routeName, cod: 0, cash: 0, bank: 0, count: 0 };
+    r.cod += cod;
+    if (bank) r.bank += cod;
+    else r.cash += cod;
+    r.count += 1;
+    routes.set(routeName, r);
+  }
+  return {
+    totalDelivered: rows.length,
+    totalOrderValue,
+    totalCOD,
+    totalCash,
+    totalBank,
+    routeBreakdown: Array.from(routes.values())
+  };
+};
+
+const mapShiftReportRow = (r: any, derived?: { cash: number; bank: number }) => {
+  const totalCOD = toNumber(r.total_cod);
+  const hasStoredSplit = r.total_cash !== null && r.total_cash !== undefined;
+  const totalCash = hasStoredSplit ? toNumber(r.total_cash) : derived ? derived.cash : totalCOD;
+  const totalBank = hasStoredSplit
+    ? toNumber(r.total_bank)
+    : derived
+    ? derived.bank
+    : Math.max(0, totalCOD - totalCash);
+  return {
+    id: r.id,
+    driverId: r.driver_id,
+    driverName: r.driver_name,
+    driverUsername: r.driver_username,
+    shiftName: r.shift_name,
+    totalDelivered: parseInt(r.total_delivered || 0, 10),
+    totalOrderValue: toNumber(r.total_order_value),
+    totalCOD,
+    totalCash,
+    totalBank,
+    additionalFee: toNumber(r.additional_fee),
+    feeNote: r.fee_note || '',
+    feeImage: r.fee_image || '',
+    shiftImages: r.shift_images || [],
+    orderIds: r.order_ids || [],
+    routeBreakdown: r.route_breakdown || [],
+    status: r.status === 'CONFIRMED' || r.status === 'Đã xác nhận' ? 'Đã xác nhận' : 'PENDING',
+    rawStatus: r.status,
+    confirmedBy: r.confirmed_by,
+    confirmedAt: r.confirmed_at,
+    timestamp: r.created_at ? formatVNDateTime(r.created_at) : '',
+    createdAt: r.created_at
+  };
+};
+
 export const shiftReportService = {
   async getAllShiftReports() {
     const res = await query(`
@@ -885,28 +986,39 @@ export const shiftReportService = {
       ORDER BY created_at DESC 
       LIMIT 300
     `);
-    return res.rows.map((r) => ({
-      id: r.id,
-      driverId: r.driver_id,
-      driverName: r.driver_name,
-      driverUsername: r.driver_username,
-      shiftName: r.shift_name,
-      totalDelivered: parseInt(r.total_delivered || 0, 10),
-      totalOrderValue: parseFloat(r.total_order_value || 0),
-      totalCOD: parseFloat(r.total_cod || 0),
-      additionalFee: parseFloat(r.additional_fee || 0),
-      feeNote: r.fee_note || '',
-      feeImage: r.fee_image || '',
-      shiftImages: r.shift_images || [],
-      orderIds: r.order_ids || [],
-      routeBreakdown: r.route_breakdown || [],
-      status: r.status === 'CONFIRMED' || r.status === 'Đã xác nhận' ? 'Đã xác nhận' : 'PENDING',
-      rawStatus: r.status,
-      confirmedBy: r.confirmed_by,
-      confirmedAt: r.confirmed_at,
-      timestamp: r.created_at ? formatVNDateTime(r.created_at) : '',
-      createdAt: r.created_at
-    }));
+
+    // Báo cáo cũ chưa lưu tách tiền mặt / CK: tính lại từ các đơn đã gắn vào báo cáo đó
+    const legacyIds = res.rows
+      .filter((r: any) => r.total_cash === null || r.total_cash === undefined)
+      .map((r: any) => r.id);
+    const derivedById = new Map<string, { cash: number; bank: number }>();
+    if (legacyIds.length > 0) {
+      try {
+        const linked = await query(
+          `SELECT shift_report_id, cod_amount, payment_method FROM orders WHERE shift_report_id = ANY($1::text[])`,
+          [legacyIds]
+        );
+        for (const o of linked.rows) {
+          const cur = derivedById.get(o.shift_report_id) || { cash: 0, bank: 0 };
+          const cod = toNumber(o.cod_amount);
+          if (isBankMethod(o.payment_method)) cur.bank += cod;
+          else cur.cash += cod;
+          derivedById.set(o.shift_report_id, cur);
+        }
+      } catch (err) {
+        console.warn('Could not derive cash/bank split for legacy shift reports:', err);
+      }
+    }
+
+    return res.rows.map((r: any) => mapShiftReportRow(r, derivedById.get(r.id)));
+  },
+
+  async getShiftReportsForDriver(driverId: string, username: string) {
+    const res = await query(
+      `SELECT * FROM shift_reports WHERE driver_id = $1 OR LOWER(driver_username) = LOWER($2) ORDER BY created_at DESC LIMIT 100`,
+      [driverId, username || '']
+    );
+    return res.rows.map((r: any) => mapShiftReportRow(r));
   },
 
   async createShiftReport(data: {
@@ -917,6 +1029,8 @@ export const shiftReportService = {
     totalDelivered: number;
     totalOrderValue: number;
     totalCOD: number;
+    totalCash?: number;
+    totalBank?: number;
     additionalFee?: number;
     feeNote?: string;
     feeImage?: string;
@@ -924,75 +1038,138 @@ export const shiftReportService = {
     orderIds?: string[];
     routeBreakdown?: Array<{ routeName: string; cod: number; count?: number }>;
   }) {
-    const id = `SHIFT-${Date.now()}`;
+    const id = `SHIFT-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const requestedIds = Array.isArray(data.orderIds)
+      ? Array.from(new Set(data.orderIds.map((x) => String(x)).filter(Boolean)))
+      : [];
+    const additionalFee = Math.max(0, Math.round(toNumber(data.additionalFee)));
+
+    // Mặc định (client cũ không gửi danh sách đơn): dùng số liệu client gửi
+    let totals = {
+      totalDelivered: Number(data.totalDelivered) || 0,
+      totalOrderValue: toNumber(data.totalOrderValue),
+      totalCOD: toNumber(data.totalCOD),
+      totalCash: data.totalCash !== undefined ? toNumber(data.totalCash) : toNumber(data.totalCOD),
+      totalBank: data.totalBank !== undefined ? toNumber(data.totalBank) : 0,
+      routeBreakdown: Array.isArray(data.routeBreakdown) ? (data.routeBreakdown as any[]) : []
+    };
+    let settledIds: string[] = [];
+    let skippedIds: string[] = [];
+
+    if (requestedIds.length > 0) {
+      // Khóa nguyên tử: chỉ nhận các đơn ĐÃ GIAO, CHƯA NỘP, đúng tài xế => chống nộp trùng 2 lần / nộp hộ đơn người khác
+      const claimed = await query(
+        `UPDATE orders SET is_settled = TRUE, shift_report_id = $1, updated_at = NOW()
+         WHERE id = ANY($2::text[])
+           AND status = 'DELIVERED'
+           AND COALESCE(is_settled, FALSE) = FALSE
+           AND ($3::text IS NULL OR driver_id = $3::text)
+         RETURNING id, route_id, cod_amount, total_amount, payment_method`,
+        [id, requestedIds, data.driverId || null]
+      );
+
+      if (claimed.rows.length === 0) {
+        const conflict: any = new Error(
+          'Các đơn trong báo cáo này đã được nộp ở một báo cáo khác (hoặc chưa hoàn tất). Vui lòng tải lại trang.'
+        );
+        conflict.statusCode = 409;
+        throw conflict;
+      }
+
+      settledIds = claimed.rows.map((r: any) => r.id);
+      skippedIds = requestedIds.filter((x) => !settledIds.includes(x));
+      totals = summarizeSettledOrders(claimed.rows);
+    }
+
     const storedFeeImage = data.feeImage ? saveBase64ImageIfPresent(data.feeImage, 'fee') : '';
     const storedShiftImages = Array.isArray(data.shiftImages)
       ? data.shiftImages.map((img) => saveBase64ImageIfPresent(img, 'shift')).filter(Boolean)
       : [];
-    const orderIds = Array.isArray(data.orderIds) ? data.orderIds : [];
-    const routeBreakdown = Array.isArray(data.routeBreakdown) ? data.routeBreakdown : [];
 
-    const res = await query(
-      `
-      INSERT INTO shift_reports (
-        id, driver_id, driver_name, driver_username, shift_name,
-        total_delivered, total_order_value, total_cod,
-        additional_fee, fee_note, fee_image, shift_images,
-        order_ids, route_breakdown, status
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'PENDING')
-      RETURNING *
-    `,
-      [
-        id,
-        data.driverId || null,
-        data.driverName,
-        data.driverUsername,
-        data.shiftName,
-        data.totalDelivered || 0,
-        data.totalOrderValue || 0,
-        data.totalCOD || 0,
-        data.additionalFee || 0,
-        data.feeNote || '',
-        storedFeeImage,
-        JSON.stringify(storedShiftImages),
-        JSON.stringify(orderIds),
-        JSON.stringify(routeBreakdown)
-      ]
-    );
-
-    // Đánh dấu các đơn hàng trong ca này đã được nộp tiền (is_settled = TRUE) trên PostgreSQL
-    if (orderIds.length > 0) {
-      await query(
-        `UPDATE orders SET is_settled = TRUE, shift_report_id = $1, updated_at = NOW() WHERE id = ANY($2::text[])`,
-        [id, orderIds]
-      ).catch((err) => console.warn('Could not mark orders as settled:', err));
+    let res;
+    try {
+      res = await query(
+        `
+        INSERT INTO shift_reports (
+          id, driver_id, driver_name, driver_username, shift_name,
+          total_delivered, total_order_value, total_cod,
+          additional_fee, fee_note, fee_image, shift_images,
+          order_ids, route_breakdown, total_cash, total_bank, status
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'PENDING')
+        RETURNING *
+      `,
+        [
+          id,
+          data.driverId || null,
+          data.driverName,
+          data.driverUsername,
+          data.shiftName,
+          totals.totalDelivered,
+          totals.totalOrderValue,
+          totals.totalCOD,
+          additionalFee,
+          data.feeNote || '',
+          storedFeeImage,
+          JSON.stringify(storedShiftImages),
+          JSON.stringify(settledIds.length > 0 ? settledIds : requestedIds),
+          JSON.stringify(totals.routeBreakdown),
+          totals.totalCash,
+          totals.totalBank
+        ]
+      );
+    } catch (err) {
+      // Hoàn tác khóa đơn nếu không ghi được báo cáo
+      if (settledIds.length > 0) {
+        await query(
+          `UPDATE orders SET is_settled = FALSE, shift_report_id = NULL, updated_at = NOW() WHERE shift_report_id = $1`,
+          [id]
+        ).catch((e) => console.warn('Rollback settled orders failed:', e));
+      }
+      throw err;
     }
 
-    // Dual-sync to Google Sheet
+    const report = mapShiftReportRow(res.rows[0]);
+
+    // Dual-sync to Google Sheet (số liệu đã tính lại trên máy chủ)
     syncToGoogleSheetAsync('saveShiftReport', {
       ...data,
+      ...totals,
+      additionalFee,
+      orderIds: report.orderIds,
+      feeImage: data.feeImage,
+      shiftImages: data.shiftImages,
       id,
       timestamp: formatVNDateTime()
     });
 
-    return res.rows[0];
+    return { ...report, skippedOrderIds: skippedIds };
   },
 
   async confirmShiftReport(reportId: string, confirmedBy: string) {
+    // Giữ nguyên thời điểm xác nhận đầu tiên (thời điểm Kế toán thực nhận tiền) khi bấm duyệt lại
     const res = await query(
       `
       UPDATE shift_reports 
-      SET status = 'CONFIRMED', confirmed_by = $2, confirmed_at = NOW()
+      SET status = 'CONFIRMED',
+          confirmed_by = COALESCE(confirmed_by, $2),
+          confirmed_at = COALESCE(confirmed_at, NOW())
       WHERE id = $1
       RETURNING *
     `,
       [reportId, confirmedBy]
     );
 
+    if (res.rowCount === 0) {
+      const notFound: any = new Error('Không tìm thấy báo cáo nộp ca');
+      notFound.statusCode = 404;
+      throw notFound;
+    }
+
     // Dual-sync to Google Sheet
     syncToGoogleSheetAsync('confirmShiftReport', { reportId });
 
-    return res.rows[0];
+    // Giữ tương thích phản hồi cũ: status = 'CONFIRMED'
+    return { ...mapShiftReportRow(res.rows[0]), status: res.rows[0].status };
   }
 };
 
@@ -1021,9 +1198,13 @@ export const expenseService = {
   ) {
     const results = [];
     for (const exp of expenses) {
-      if (!exp.note || !exp.amount) continue;
+      // Số tiền: số thì làm tròn, chuỗi ("150,000" / "150.000") thì chỉ giữ chữ số
+      const amount =
+        typeof exp.amount === 'number'
+          ? Math.round(exp.amount)
+          : parseInt(String(exp.amount ?? '').replace(/\D/g, ''), 10) || 0;
+      if (!exp.note || !String(exp.note).trim() || amount <= 0) continue;
       const id = exp.id || `EXP-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-      const amount = parseFloat(String(exp.amount).replace(/\D/g, '')) || 0;
       const storedImg = exp.image ? saveBase64ImageIfPresent(exp.image, 'exp') : '';
 
       const res = await query(
@@ -1063,6 +1244,7 @@ export const expenseService = {
       totalThu: parseFloat(s.total_thu || 0),
       totalChi: parseFloat(s.total_chi || 0),
       currentBalance: parseFloat(s.current_balance || 0),
+      calcVersion: s.calc_version !== null && s.calc_version !== undefined ? Number(s.calc_version) : 1,
       accountantName: s.accountant_name || '',
       createdAt: s.created_at,
       updatedAt: s.updated_at
@@ -1077,6 +1259,7 @@ export const expenseService = {
     totalChi: number;
     currentBalance: number;
     accountantName: string;
+    calcVersion?: number;
   }) {
     const rawDate = (data.reportDate || data.date || formatVNDateOnly()).trim();
     const parts = rawDate.split('/');
@@ -1085,38 +1268,46 @@ export const expenseService = {
         ? `${parts[0].padStart(2, '0')}/${parts[1].padStart(2, '0')}/${parts[2]}`
         : rawDate;
     const id = `SUM-${reportDate.replace(/\D/g, '') || Date.now()}`;
+    const previousBalance = Number(data.previousBalance) || 0;
+    const totalThu = Number(data.totalThu) || 0;
+    const totalChi = Number(data.totalChi) || 0;
+    // Luôn tính lại tồn cuối kỳ trên máy chủ để không lệch công thức: Tồn đầu + Thu - Chi
+    const currentBalance = previousBalance + totalThu - totalChi;
+    const calcVersion = Number(data.calcVersion) || 1;
 
     const res = await query(
       `
       INSERT INTO daily_summaries (
-        id, report_date, previous_balance, total_thu, total_chi, current_balance, accountant_name
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        id, report_date, previous_balance, total_thu, total_chi, current_balance, accountant_name, calc_version
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
       ON CONFLICT (report_date) DO UPDATE SET
         previous_balance = EXCLUDED.previous_balance,
         total_thu = EXCLUDED.total_thu,
         total_chi = EXCLUDED.total_chi,
         current_balance = EXCLUDED.current_balance,
         accountant_name = EXCLUDED.accountant_name,
+        calc_version = EXCLUDED.calc_version,
         updated_at = NOW()
       RETURNING *
     `,
       [
         id,
         reportDate,
-        Number(data.previousBalance) || 0,
-        Number(data.totalThu) || 0,
-        Number(data.totalChi) || 0,
-        Number(data.currentBalance) || 0,
-        data.accountantName || 'Kế toán'
+        previousBalance,
+        totalThu,
+        totalChi,
+        currentBalance,
+        data.accountantName || 'Kế toán',
+        calcVersion
       ]
     );
 
     syncToGoogleSheetAsync('saveDailySummary', {
       date: formatVNDateTime(),
-      previousBalance: data.previousBalance,
-      totalThu: data.totalThu,
-      totalChi: data.totalChi,
-      currentBalance: data.currentBalance,
+      previousBalance,
+      totalThu,
+      totalChi,
+      currentBalance,
       accountantName: data.accountantName || 'Kế toán'
     });
 

@@ -11,7 +11,8 @@ import {
   isTodayDate,
   parseFlexibleDate,
   getOrderActualCOD,
-  formatPaymentMethod
+  formatPaymentMethod,
+  matchesOrderDateFilter
 } from '../types';
 import { createDriver, getAllUsers, updateUser, deleteUser, getCurrentUser } from '../services/authService';
 import {
@@ -183,26 +184,10 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
   // --- BỘ LỌC ĐƠN HÀNG THÔNG MINH ---
   const filteredOrders = useMemo(() => {
     const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const startOfYesterday = startOfToday - 86400 * 1000;
-    const startOfWeek = startOfToday - 7 * 86400 * 1000;
 
     return orders.filter((o) => {
-      const d = parseFlexibleDate(o.createdAt, o.id);
-      const ts = d ? d.getTime() : startOfToday;
-      const isUnfinished =
-        o.status === OrderStatus.ASSIGNED ||
-        o.status === OrderStatus.DELIVERING ||
-        o.status === OrderStatus.ARRIVED;
-
-      // 1. Lọc theo ngày
-      if (dateFilter === 'TODAY') {
-        if (!isTodayDate(o.createdAt, o.id) && !isUnfinished) return false;
-      } else if (dateFilter === 'YESTERDAY') {
-        if (ts < startOfYesterday || ts >= startOfToday) return false;
-      } else if (dateFilter === 'WEEK') {
-        if (ts < startOfWeek) return false;
-      }
+      // 1. Lọc theo ngày (đơn đã giao tính theo ngày giao để doanh thu rơi đúng ngày thu tiền; "Hôm nay" gồm cả đơn tồn)
+      if (!matchesOrderDateFilter(o, dateFilter, now)) return false;
 
       // 2. Lọc theo Tài xế
       if (driverFilter === 'UNASSIGNED') {
@@ -526,13 +511,32 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
 
   const handleSaveOrderEdit = async () => {
     if (!selectedOrder) return;
+    const parsedVal = parseInt(String(editOrderValue).replace(/\D/g, ''), 10) || 0;
+    const parsedCod =
+      editStatus === OrderStatus.DELIVERED
+        ? parseInt(String(editCodAmount).replace(/\D/g, ''), 10) || 0
+        : parsedVal;
+
+    // Đơn đã nằm trong báo cáo nộp ca: sửa tiền / hình thức / trạng thái sẽ làm lệch với số tiền tài xế đã nộp
+    if (selectedOrder.isSettled) {
+      const oldCod = getOrderActualCOD(selectedOrder);
+      const oldMethod = String(selectedOrder.paymentMethod || selectedOrder.codTransaction?.method || PaymentMethod.CASH);
+      const moneyChanged =
+        editStatus !== selectedOrder.status ||
+        (editStatus === OrderStatus.DELIVERED && oldCod !== null && parsedCod !== oldCod) ||
+        editPaymentMethod !== oldMethod;
+      if (
+        moneyChanged &&
+        !window.confirm(
+          'Đơn này đã được tài xế nộp tiền trong báo cáo chốt ca.\nSửa số tiền / hình thức thanh toán / trạng thái sẽ làm lệch với số tiền đã nộp và Kế toán cần đối chiếu lại thủ công.\n\nBạn vẫn muốn lưu?'
+        )
+      ) {
+        return;
+      }
+    }
+
     setIsSavingOrderEdit(true);
     try {
-      const parsedVal = parseInt(String(editOrderValue).replace(/\D/g, ''), 10) || 0;
-      const parsedCod =
-        editStatus === OrderStatus.DELIVERED
-          ? parseInt(String(editCodAmount).replace(/\D/g, ''), 10) || 0
-          : parsedVal;
       const updated = await updateOrderDetails(selectedOrder.id, {
         customerName: editCustomerName,
         customerPhone: editCustomerPhone,
@@ -1072,7 +1076,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
               <ul className="divide-y divide-gray-100">
                 {staffList.map((driver) => {
                   const driverTodayOrders = orders.filter(
-                    (o) => o.driverId === driver.id && isTodayDate(o.createdAt, o.id)
+                    (o) => o.driverId === driver.id && matchesOrderDateFilter(o, 'TODAY')
                   );
                   const deliveredCount = driverTodayOrders.filter(
                     (o) => o.status === OrderStatus.DELIVERED

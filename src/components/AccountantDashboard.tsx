@@ -1,7 +1,20 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import * as L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { Order, OrderStatus, isTodayDate, parseFlexibleDate, getOrderActualCOD, formatPaymentMethod } from '../types';
+import {
+    Order,
+    OrderStatus,
+    isTodayDate,
+    getOrderActualCOD,
+    formatPaymentMethod,
+    matchesOrderDateFilter,
+    summarizeCollections,
+    getShiftReportCash,
+    getShiftReportBank,
+    getShiftReportNetCash,
+    isShiftReportConfirmed
+} from '../types';
+import { computeCashbook, SUMMARY_CALC_VERSION } from '../services/cashbook';
 import {
     getCurrentUser,
     getShiftReports,
@@ -123,8 +136,8 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                 await confirmShiftReport(id);
             }
             await fetchAccountingData();
-        } catch (error) {
-            alert('Lỗi xác nhận: ' + error);
+        } catch (error: any) {
+            alert(error?.message || 'Lỗi xác nhận nộp ca, vui lòng thử lại.');
         } finally {
             setConfirmingId(null);
         }
@@ -156,33 +169,11 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
         return;
     }, [activeTab]);
 
-    const matchesDateFilter = (dateInput: any, filter: 'TODAY' | 'YESTERDAY' | 'WEEK' | 'ALL') => {
-        if (filter === 'ALL') return true;
-        if (filter === 'TODAY') return isTodayDate(dateInput);
-        const d = parseFlexibleDate(dateInput);
-        if (!d) return false;
-        const now = new Date();
-        if (filter === 'YESTERDAY') {
-            const yesterday = new Date(now);
-            yesterday.setDate(now.getDate() - 1);
-            return (
-                d.getDate() === yesterday.getDate() &&
-                d.getMonth() === yesterday.getMonth() &&
-                d.getFullYear() === yesterday.getFullYear()
-            );
-        }
-        if (filter === 'WEEK') {
-            const sevenDaysAgo = new Date(now);
-            sevenDaysAgo.setDate(now.getDate() - 7);
-            sevenDaysAgo.setHours(0, 0, 0, 0);
-            return d >= sevenDaysAgo;
-        }
-        return true;
-    };
-
     const filteredOverviewOrders = useMemo(() => {
+        const now = new Date();
         return ordersData.filter(o => {
-            if (!matchesDateFilter(o.createdAt, dateFilter)) return false;
+            // Đơn đã giao tính theo ngày giao (doanh thu rơi đúng ngày thu tiền), "Hôm nay" gồm cả đơn tồn chưa xong
+            if (!matchesOrderDateFilter(o, dateFilter, now)) return false;
             if (searchQuery.trim()) {
                 const q = searchQuery.toLowerCase().trim();
                 const matchId = (o.id || '').toLowerCase().includes(q);
@@ -272,15 +263,10 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
     }, [activeTab, ordersData, liveDrivers]);
 
     // --- TÍNH TOÁN DATA ---
-    const totalRevenue = filteredOverviewOrders.reduce((sum, o) => sum + (getOrderActualCOD(o) || 0), 0);
-    const totalCashRevenue = filteredOverviewOrders.reduce((sum, o) => {
-        const cod = getOrderActualCOD(o);
-        if (cod === null) return sum;
-        const m = String(o.paymentMethod || o.codTransaction?.method || 'CASH').toUpperCase();
-        if (m === 'TRANSFER' || m === 'BANK_TRANSFER' || m === 'QR' || m === 'VIETQR') return sum;
-        return sum + cod;
-    }, 0);
-    const totalBankRevenue = Math.max(0, totalRevenue - totalCashRevenue);
+    const overviewCollections = summarizeCollections(filteredOverviewOrders);
+    const totalRevenue = overviewCollections.total;
+    const totalCashRevenue = overviewCollections.cash;
+    const totalBankRevenue = overviewCollections.bank;
     const pendingRevenue = filteredOverviewOrders
         .filter(o => o.status !== OrderStatus.DELIVERED && o.status !== OrderStatus.CANCELED)
         .reduce((sum, o) => sum + (o.orderValue || 0), 0);
@@ -327,20 +313,19 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
     const safeShiftReports = Array.isArray(shiftReports) ? shiftReports : [];
     const safeExpensesList = Array.isArray(expensesList) ? expensesList : [];
 
-    const isReportConfirmed = (r: any) => r.status === 'Đã xác nhận' || r.status === 'CONFIRMED';
+    const isReportConfirmed = (r: any) => isShiftReportConfirmed(r);
 
     const filteredShiftReports = safeShiftReports.filter(r => {
-        if (shiftFilter === 'TODAY') return isTodayDate(r.timestamp);
+        if (shiftFilter === 'TODAY') return isTodayDate(r.createdAt || r.timestamp);
         if (shiftFilter === 'PENDING') return !isReportConfirmed(r);
         return true;
     });
 
     const pendingReportsCount = safeShiftReports.filter(r => !isReportConfirmed(r)).length;
 
-    const totalDisplayedShiftMoney = filteredShiftReports.reduce(
-        (sum, r) => sum + (Number(r.totalCOD) || 0) - (Number(r.additionalFee) || 0),
-        0
-    );
+    // Tiền mặt tài xế phải nộp (đã trừ phí ứng) và phần CK/QR cần đối chiếu sao kê ngân hàng
+    const totalDisplayedShiftMoney = filteredShiftReports.reduce((sum, r) => sum + getShiftReportNetCash(r), 0);
+    const totalDisplayedShiftBank = filteredShiftReports.reduce((sum, r) => sum + getShiftReportBank(r), 0);
 
     // Group reports by driverName
     const reportsByDriver = filteredShiftReports.reduce((acc, report) => {
@@ -353,6 +338,8 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                 confirmedThucNop: 0,
                 unconfirmedThucNop: 0,
                 totalCOD: 0,
+                totalCash: 0,
+                totalBank: 0,
                 totalFee: 0,
                 feeNotes: [],
                 images: [],
@@ -364,12 +351,14 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
 
         acc[name].reports.push(report);
         acc[name].totalCOD += Number(report.totalCOD) || 0;
+        acc[name].totalCash += getShiftReportCash(report);
+        acc[name].totalBank += getShiftReportBank(report);
         acc[name].totalFee += Number(report.additionalFee) || 0;
         if (report.feeNote && String(report.feeNote).trim()) {
             acc[name].feeNotes.push(String(report.feeNote).trim());
         }
 
-        const thucNop = (Number(report.totalCOD) || 0) - (Number(report.additionalFee) || 0);
+        const thucNop = getShiftReportNetCash(report);
         acc[name].totalThucNop += thucNop;
         acc[name].idList.push(report.id);
 
@@ -408,6 +397,8 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
         confirmedThucNop: number;
         unconfirmedThucNop: number;
         totalCOD: number;
+        totalCash: number;
+        totalBank: number;
         totalFee: number;
         feeNotes: string[];
         images: string[];
@@ -494,8 +485,8 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
             setExpenseMessage('Lưu khoản chi thành công!');
             setExpenseRows([{ id: Date.now().toString(), note: '', amount: '', image: '' }]);
             await fetchAccountingData();
-        } catch (error) {
-            setExpenseMessage('Lỗi khi lưu. Vui lòng thử lại.');
+        } catch (error: any) {
+            setExpenseMessage(error?.message || 'Lỗi khi lưu. Vui lòng thử lại.');
         } finally {
             setIsSavingExpense(false);
             setTimeout(() => setExpenseMessage(''), 3000);
@@ -507,58 +498,16 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
     const todayStrDisplay = `${String(nowObj.getDate()).padStart(2, '0')}/${String(nowObj.getMonth() + 1).padStart(2, '0')}/${nowObj.getFullYear()}`;
 
     const calculateSummary = () => {
-        let totalThuAllTime = 0;
-        let totalChiAllTime = 0;
-        let totalThuToday = 0;
-        let totalChiToday = 0;
-
-        safeShiftReports.forEach(r => {
-            const amount = (Number(r.totalCOD) || 0) - (Number(r.additionalFee) || 0);
-            totalThuAllTime += amount;
-            if (isTodayDate(r.createdAt || r.timestamp)) {
-                totalThuToday += amount;
-            }
+        // Sổ quỹ TIỀN MẶT: chỉ cộng tiền mặt (đã trừ phí ứng) của báo cáo Kế toán ĐÃ XÁC NHẬN nhận tiền, theo thời điểm xác nhận.
+        // Tồn đầu kỳ = tồn cuối lần chốt sổ gần nhất + mọi thu/chi phát sinh sau lần chốt đó (kể cả các ngày quên chốt sổ).
+        const parsedCustom =
+            customPrevBalance !== null ? parseInt(customPrevBalance.replace(/[^\d-]/g, ''), 10) || 0 : null;
+        return computeCashbook({
+            shiftReports: safeShiftReports,
+            expenses: safeExpensesList,
+            summaries: dailySummaries,
+            customPreviousBalance: parsedCustom
         });
-
-        safeExpensesList.forEach(e => {
-            const amount = Number(e.amount) || 0;
-            totalChiAllTime += amount;
-            if (isTodayDate(e.createdAt || e.timestamp)) {
-                totalChiToday += amount;
-            }
-        });
-
-        // Nếu hôm nay đã từng lưu chốt sổ với số tồn đầu kỳ điều chỉnh, giữ nguyên số tồn đầu kỳ đó khi tải lại trang
-        const todaySavedSummary = dailySummaries.find((s: any) => {
-            const dStr = s.reportDate || s.date || '';
-            return dStr === todayStrDisplay || isTodayDate(dStr);
-        });
-
-        // Ưu tiên lấy tồn quỹ cuối kỳ của ngày chốt sổ gần nhất trước hôm nay (nếu có)
-        const latestPriorSummary = dailySummaries.find((s: any) => {
-            const dStr = s.reportDate || s.date || '';
-            return dStr && dStr !== todayStrDisplay && !isTodayDate(dStr);
-        });
-
-        const autoPreviousBalance = todaySavedSummary
-            ? Number(todaySavedSummary.previousBalance || 0)
-            : latestPriorSummary
-            ? Number(latestPriorSummary.currentBalance || 0)
-            : (totalThuAllTime - totalThuToday) - (totalChiAllTime - totalChiToday);
-
-        const previousBalance =
-            customPrevBalance !== null
-                ? parseInt(customPrevBalance.replace(/[^\d-]/g, ''), 10) || 0
-                : autoPreviousBalance;
-
-        const currentBalance = previousBalance + totalThuToday - totalChiToday;
-
-        return {
-            todayThu: totalThuToday,
-            todayChi: totalChiToday,
-            previousBalance,
-            currentBalance
-        };
     };
 
     const handleSaveSummary = async () => {
@@ -578,7 +527,8 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                 totalThu: currentData.todayThu,
                 totalChi: currentData.todayChi,
                 currentBalance: currentData.currentBalance,
-                accountantName: currentUser?.fullName || 'Kế toán'
+                accountantName: currentUser?.fullName || 'Kế toán',
+                calcVersion: SUMMARY_CALC_VERSION
             });
 
             if (res) {
@@ -586,11 +536,12 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                 localStorage.setItem('lastSummaryDate', todayDateStr);
                 setIsEditingPrevBalance(false);
                 await fetchAccountingData();
+                setCustomPrevBalance(null);
             } else {
                 throw new Error('Lỗi lưu dữ liệu');
             }
-        } catch (error) {
-            setSummaryMessage({ type: 'error', text: 'Lỗi không thể chốt sổ, vui lòng thử lại.' });
+        } catch (error: any) {
+            setSummaryMessage({ type: 'error', text: error?.message || 'Lỗi không thể chốt sổ, vui lòng thử lại.' });
         } finally {
             setIsSavingSummary(false);
             setTimeout(() => setSummaryMessage(null), 5000);
@@ -652,7 +603,7 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                         <div className="bg-white p-3.5 rounded-xl border border-slate-200/80 space-y-2.5">
                             <div className="flex flex-wrap gap-1.5">
                                 {([
-                                    { key: 'TODAY', label: 'Hôm nay' },
+                                    { key: 'TODAY', label: 'Hôm nay & Đơn tồn' },
                                     { key: 'YESTERDAY', label: 'Hôm qua' },
                                     { key: 'WEEK', label: '7 ngày' },
                                     { key: 'ALL', label: 'Tất cả' }
@@ -776,9 +727,14 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                         <div className="bg-blue-600 rounded-2xl p-5 text-white shadow-sm flex items-center justify-between">
                             <div>
                                 <h2 className="text-blue-100 text-xs font-medium mb-1">
-                                    Tổng nộp chốt ca ({shiftFilter === 'TODAY' ? 'Hôm nay' : shiftFilter === 'PENDING' ? 'Chờ duyệt' : 'Tất cả'})
+                                    Tiền mặt nộp chốt ca ({shiftFilter === 'TODAY' ? 'Hôm nay' : shiftFilter === 'PENDING' ? 'Chờ duyệt' : 'Tất cả'})
                                 </h2>
                                 <div className="text-3xl font-bold tracking-tight">{totalDisplayedShiftMoney.toLocaleString()} <span className="text-base font-normal text-blue-200">đ</span></div>
+                                {totalDisplayedShiftBank > 0 && (
+                                    <div className="text-xs text-blue-100 mt-1.5">
+                                        CK / QR cần đối chiếu sao kê: <b className="text-white">{totalDisplayedShiftBank.toLocaleString()}đ</b>
+                                    </div>
+                                )}
                             </div>
                             <div className="bg-white/15 p-3 rounded-full">
                                 <svg className="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
@@ -847,53 +803,72 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                             {group.reports.map((r: any, rIdx: number) => {
                                                 const confirmedThis = isReportConfirmed(r);
                                                 const statusBadge = confirmedThis ? (
-                                                    <span className="text-[10px] font-bold bg-green-50 text-green-700 px-2 py-0.5 rounded border border-green-200">✓ Đã thu</span>
+                                                    <span className="text-[11px] font-semibold bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded border border-emerald-200">Đã thu</span>
                                                 ) : (
-                                                    <span className="text-[10px] font-bold bg-orange-50 text-orange-700 px-2 py-0.5 rounded border border-orange-200">Chờ thu</span>
+                                                    <span className="text-[11px] font-semibold bg-orange-50 text-orange-700 px-2 py-0.5 rounded border border-orange-200">Chờ thu</span>
                                                 );
+                                                const renderSplit = (cash?: number, bank?: number) =>
+                                                    cash !== undefined && bank !== undefined && bank > 0 ? (
+                                                        <span className="block text-[11px] text-slate-500 text-right font-medium">
+                                                            TM {Number(cash).toLocaleString()} • CK/QR {Number(bank).toLocaleString()}
+                                                        </span>
+                                                    ) : null;
                                                 if (r.routeBreakdown && Array.isArray(r.routeBreakdown) && r.routeBreakdown.length > 0) {
                                                     return r.routeBreakdown.map((bDown: any, bIdx: number) => (
-                                                        <div key={`${rIdx}-${bIdx}`} className="flex justify-between items-center bg-gray-50 px-3 py-2.5 rounded-xl border border-gray-100 shadow-sm">
+                                                        <div key={`${rIdx}-${bIdx}`} className="flex justify-between items-center bg-slate-50 px-3 py-2.5 rounded-xl border border-slate-100">
                                                             <div className="flex items-center gap-2">
-                                                                <div className="w-1.5 h-4 bg-emerald-500 rounded-full"></div>
+                                                                <span className="w-2 h-2 bg-emerald-500 rounded-full shrink-0"></span>
                                                                 <div>
-                                                                    <div className="flex items-center gap-1.5">
-                                                                        <span className="font-bold text-gray-700 text-[13px]">{bDown.routeName || `Báo cáo tuyến ${bIdx + 1}`}</span>
+                                                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                                                        <span className="font-semibold text-slate-700 text-[13px]">{bDown.routeName || `Báo cáo tuyến ${bIdx + 1}`}</span>
+                                                                        {bDown.count ? <span className="text-[11px] text-slate-500">({bDown.count} đơn)</span> : null}
                                                                         {statusBadge}
                                                                     </div>
-                                                                    <span className="text-[10px] text-gray-400">{r.timestamp}</span>
+                                                                    <span className="text-[11px] text-slate-400">{r.timestamp}</span>
                                                                 </div>
                                                             </div>
-                                                            <span className="font-bold text-blue-600">{(Number(bDown.cod) || 0).toLocaleString()}đ</span>
+                                                            <div>
+                                                                <span className="font-bold text-blue-600 block text-right">{(Number(bDown.cod) || 0).toLocaleString()}đ</span>
+                                                                {renderSplit(bDown.cash, bDown.bank)}
+                                                            </div>
                                                         </div>
                                                     ));
                                                 } else {
                                                     const routeName = (r.shiftName || '').replace('Nộp tuyến:', '').trim();
                                                     return (
-                                                        <div key={rIdx} className="flex justify-between items-center bg-gray-50 px-3 py-2.5 rounded-xl border border-gray-100 shadow-sm">
+                                                        <div key={rIdx} className="flex justify-between items-center bg-slate-50 px-3 py-2.5 rounded-xl border border-slate-100">
                                                             <div className="flex items-center gap-2">
-                                                                <div className="w-1.5 h-4 bg-blue-500 rounded-full"></div>
+                                                                <span className="w-2 h-2 bg-blue-500 rounded-full shrink-0"></span>
                                                                 <div>
                                                                     <div className="flex items-center gap-1.5">
-                                                                        <span className="font-bold text-gray-700 text-[13px]">{routeName || `Báo cáo tuyến ${rIdx + 1}`}</span>
+                                                                        <span className="font-semibold text-slate-700 text-[13px]">{routeName || `Báo cáo tuyến ${rIdx + 1}`}</span>
                                                                         {statusBadge}
                                                                     </div>
-                                                                    <span className="text-[10px] text-gray-400">{r.timestamp}</span>
+                                                                    <span className="text-[11px] text-slate-400">{r.timestamp}</span>
                                                                 </div>
                                                             </div>
-                                                            <span className="font-bold text-blue-600">{(Number(r.totalCOD) || 0).toLocaleString()}đ</span>
+                                                            <div>
+                                                                <span className="font-bold text-blue-600 block text-right">{(Number(r.totalCOD) || 0).toLocaleString()}đ</span>
+                                                                {renderSplit(getShiftReportCash(r), getShiftReportBank(r))}
+                                                            </div>
                                                         </div>
                                                     );
                                                 }
                                             })}
                                         </div>
 
-                                        <div className="grid grid-cols-2 gap-3 text-sm bg-gray-50 p-4 rounded-xl border border-gray-100 mb-4">
-                                            <div className="text-gray-500 font-medium">Tổng thu hộ:</div>
-                                            <div className="text-right font-bold text-gray-800">{group.totalCOD.toLocaleString()}đ</div>
+                                        <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-sm bg-slate-50 p-4 rounded-xl border border-slate-100 mb-4">
+                                            <div className="text-slate-500 font-medium">Tổng thu hộ:</div>
+                                            <div className="text-right font-bold text-slate-800">{group.totalCOD.toLocaleString()}đ</div>
 
-                                            <div className="text-gray-500 font-medium flex items-center gap-1">Phí phát sinh:</div>
-                                            <div className="text-right font-bold text-red-500">-{group.totalFee.toLocaleString()}đ</div>
+                                            <div className="text-slate-500 font-medium">CK / QR (đã vào tài khoản):</div>
+                                            <div className="text-right font-semibold text-slate-600">-{group.totalBank.toLocaleString()}đ</div>
+
+                                            <div className="text-slate-500 font-medium">Tiền mặt tài xế giữ:</div>
+                                            <div className="text-right font-bold text-slate-800">{group.totalCash.toLocaleString()}đ</div>
+
+                                            <div className="text-slate-500 font-medium">Phí phát sinh đã ứng:</div>
+                                            <div className="text-right font-bold text-red-600">-{group.totalFee.toLocaleString()}đ</div>
 
                                             {group.feeNotes && group.feeNotes.length > 0 && (
                                                 <div className="col-span-2 text-xs bg-amber-50 text-amber-800 px-3 py-2 rounded-lg border border-amber-200 font-medium">
@@ -902,21 +877,23 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                             )}
                                         </div>
 
-                                        {!group.allConfirmed && group.confirmedThucNop > 0 && (
+                                        {!group.allConfirmed && group.confirmedThucNop !== 0 && (
                                             <div className="flex justify-between items-center bg-orange-50 px-3.5 py-2.5 rounded-xl border border-orange-200 mb-3">
                                                 <div className="text-xs font-bold text-orange-800">
-                                                    Cần thu thêm đợt này ({group.unconfirmedIds.length} ca mới):
-                                                    <span className="block text-[10px] font-medium text-gray-500">Đã thu ca trước: {group.confirmedThucNop.toLocaleString()}đ</span>
+                                                    Cần thu thêm đợt này ({group.unconfirmedIds.length} báo cáo mới):
+                                                    <span className="block text-[11px] font-medium text-slate-500">Đã thu trước đó: {group.confirmedThucNop.toLocaleString()}đ</span>
                                                 </div>
-                                                <div className="text-lg font-black text-orange-600">{group.unconfirmedThucNop.toLocaleString()}đ</div>
+                                                <div className="text-lg font-bold text-orange-600">{group.unconfirmedThucNop.toLocaleString()}đ</div>
                                             </div>
                                         )}
 
                                         <div className="flex justify-between items-center mb-4">
-                                            <div className="text-sm font-bold text-gray-600 uppercase tracking-wide">
-                                                {group.reports.length > 1 ? 'Tổng nhận lũy kế:' : 'Tiền nhận về:'}
+                                            <div className="text-sm font-bold text-slate-600">
+                                                {group.totalThucNop >= 0
+                                                    ? group.reports.length > 1 ? 'Tiền mặt phải nộp (lũy kế):' : 'Tiền mặt phải nộp:'
+                                                    : 'Công ty hoàn cho tài xế:'}
                                             </div>
-                                            <div className="text-2xl font-black text-blue-600 tracking-tight">{group.totalThucNop.toLocaleString()}đ</div>
+                                            <div className="text-2xl font-bold text-blue-600 tracking-tight">{Math.abs(group.totalThucNop).toLocaleString()}đ</div>
                                         </div>
 
                                         <div className="pt-4 border-t border-gray-100 flex gap-3">
@@ -938,7 +915,9 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                                         <><div className="w-5 h-5 border-2 border-white/40 border-t-white rounded-full animate-spin"></div> Đang chốt sổ...</>
                                                     ) : (
                                                         <><svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
-                                                        {group.confirmedThucNop > 0 ? `Duyệt thu thêm ${group.unconfirmedThucNop.toLocaleString()}đ` : 'Chốt ca toàn bộ'}</>
+                                                        {group.confirmedThucNop !== 0
+                                                            ? `Xác nhận đã thu thêm ${group.unconfirmedThucNop.toLocaleString()}đ`
+                                                            : `Xác nhận đã nhận ${group.unconfirmedThucNop.toLocaleString()}đ tiền mặt`}</>
                                                     )}
                                                 </button>
                                             )}
@@ -1132,12 +1111,17 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                         <span className="tabular-nums font-bold text-slate-900">{summaryData.previousBalance.toLocaleString()}đ</span>
                                     )}
                                 </div>
+                                {customPrevBalance === null && summaryData.previousBalanceSource === 'CARRIED_FROM_PRIOR' && summaryData.carriedGapAmount !== 0 && (
+                                    <div className="-mt-2 text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                                        Gồm tồn cuối ngày {summaryData.priorSummaryDate} và {summaryData.carriedGapAmount > 0 ? '+' : ''}{summaryData.carriedGapAmount.toLocaleString()}đ thu/chi phát sinh sau lần chốt sổ đó.
+                                    </div>
+                                )}
                                 <div className="flex justify-between items-center pb-3 border-b border-slate-100">
-                                    <span className="text-slate-600 flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-emerald-500"></span> Tổng Thu chốt ca hôm nay</span>
-                                    <span className="tabular-nums font-bold text-emerald-600">+{summaryData.todayThu.toLocaleString()}đ</span>
+                                    <span className="text-slate-600 flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-emerald-500"></span> Thu tiền mặt nộp ca (đã xác nhận)</span>
+                                    <span className="tabular-nums font-bold text-emerald-600">{summaryData.todayThu >= 0 ? '+' : ''}{summaryData.todayThu.toLocaleString()}đ</span>
                                 </div>
                                 <div className="flex justify-between items-center pb-3 border-b border-slate-100">
-                                    <span className="text-slate-600 flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-red-500"></span> Tổng Chi hôm nay</span>
+                                    <span className="text-slate-600 flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-red-500"></span> Tổng chi hôm nay</span>
                                     <span className="tabular-nums font-bold text-red-600">-{summaryData.todayChi.toLocaleString()}đ</span>
                                 </div>
 
@@ -1145,6 +1129,23 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                     <div className="text-xs text-slate-500 font-semibold mb-1">Tồn quỹ hiện tại (Tiền mặt thực tế)</div>
                                     <div className="text-3xl sm:text-4xl font-bold text-blue-600 tracking-tight">{summaryData.currentBalance.toLocaleString()}<span className="text-lg font-normal text-slate-500 ml-1">đ</span></div>
                                 </div>
+
+                                {(summaryData.pendingCount > 0 || summaryData.bankToday > 0) && (
+                                    <div className="space-y-2 pt-1 text-xs sm:text-sm">
+                                        {summaryData.pendingCount > 0 && (
+                                            <div className="flex justify-between items-center gap-3 bg-orange-50 border border-orange-200 text-orange-800 rounded-lg px-3 py-2">
+                                                <span>Tài xế đã báo nộp, chưa xác nhận nhận tiền ({summaryData.pendingCount} báo cáo) — chưa cộng vào quỹ</span>
+                                                <b className="whitespace-nowrap">{summaryData.pendingCash.toLocaleString()}đ</b>
+                                            </div>
+                                        )}
+                                        {summaryData.bankToday > 0 && (
+                                            <div className="flex justify-between items-center gap-3 bg-blue-50 border border-blue-200 text-blue-800 rounded-lg px-3 py-2">
+                                                <span>CK / QR trong báo cáo hôm nay — tiền vào tài khoản, không tính vào quỹ tiền mặt</span>
+                                                <b className="whitespace-nowrap">{summaryData.bankToday.toLocaleString()}đ</b>
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
                             </div>
                         </div>
 

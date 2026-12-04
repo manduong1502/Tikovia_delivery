@@ -20,8 +20,8 @@ services:
       - DB_USER=${DB_USER:-tikovia}
       - DB_PASSWORD=${DB_PASSWORD:-tikovia_secure_2026}
       - DB_NAME=${DB_NAME:-tikovia_delivery}
-      - JWT_SECRET=${JWT_SECRET:-tikovia-jwt-super-secret-2026-prod}
-      - DRIVER_SHARED_SECRET=${DRIVER_SHARED_SECRET:-tikovia-driver-secure-key-2026-change-me}
+      # Khóa ký phiên đăng nhập: BẮT BUỘC đặt trong file .env cạnh docker-compose.yml (không commit lên GitHub)
+      - JWT_SECRET=${JWT_SECRET:?Thieu JWT_SECRET trong file .env - xem huong dan deploy}
       - GOOGLE_SCRIPT_URL=${GOOGLE_SCRIPT_URL:-https://script.google.com/macros/s/AKfycbxIN0yxGmHN2GELHmaiGkfeekOyQt8sJjUNU_gRqOBtgcqZfb98P6J3qQK_pGWlGG0l/exec}
     extra_hosts:
       - "host.docker.internal:host-gateway"

@@ -176,18 +176,66 @@ export const isTodayDate = (dateInput: any, fallbackOrderId?: string): boolean =
   );
 };
 
+export const isOrderUnfinished = (order: Order): boolean =>
+  order.status === OrderStatus.ASSIGNED ||
+  order.status === OrderStatus.DELIVERING ||
+  order.status === OrderStatus.ARRIVED;
+
+/**
+ * Thời điểm giao thành công của đơn (ưu tiên giờ hoàn tất ghi trên đơn, sau đó giờ chụp ảnh POD)
+ */
+export const getOrderCompletedDate = (order: Order): Date | null => {
+  if (order.status !== OrderStatus.DELIVERED) return null;
+  const fromText = order.completedAtFormatted ? parseFlexibleDate(order.completedAtFormatted) : null;
+  if (fromText) return fromText;
+  const podTs = Number(order.proofOfDelivery?.timestamp);
+  if (podTs && !isNaN(podTs)) return new Date(podTs);
+  return null;
+};
+
+/**
+ * Ngày "phát sinh nghiệp vụ" của đơn: đơn đã giao tính theo ngày giao (để doanh thu rơi đúng ngày thu tiền),
+ * các đơn khác tính theo ngày tạo.
+ */
+export const getOrderBusinessDate = (order: Order): Date | null => {
+  if (order.status === OrderStatus.DELIVERED) {
+    return getOrderCompletedDate(order) || parseFlexibleDate(order.createdAt, order.id);
+  }
+  return parseFlexibleDate(order.createdAt, order.id);
+};
+
+export type OrderDateFilter = 'TODAY' | 'YESTERDAY' | 'WEEK' | 'ALL';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export const getStartOfDay = (d: Date = new Date()): number =>
+  new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+
+/**
+ * Bộ lọc ngày dùng chung cho Quản lý & Kế toán:
+ * - TODAY: đơn phát sinh hôm nay + mọi đơn tồn chưa hoàn tất
+ * - YESTERDAY: đơn phát sinh hôm qua
+ * - WEEK: 7 ngày gần nhất (hôm nay + 6 ngày trước)
+ */
+export const matchesOrderDateFilter = (order: Order, filter: OrderDateFilter, now: Date = new Date()): boolean => {
+  if (filter === 'ALL') return true;
+  if (filter === 'TODAY' && isOrderUnfinished(order)) return true;
+  const d = getOrderBusinessDate(order);
+  if (!d) return filter === 'TODAY';
+  const t = d.getTime();
+  const startToday = getStartOfDay(now);
+  if (filter === 'TODAY') return t >= startToday && t < startToday + DAY_MS;
+  if (filter === 'YESTERDAY') return t >= startToday - DAY_MS && t < startToday;
+  if (filter === 'WEEK') return t >= startToday - 6 * DAY_MS && t < startToday + DAY_MS;
+  return true;
+};
+
 /**
  * Kiểm tra đơn hàng thuộc về hôm nay HOẶC là đơn tồn chưa hoàn thành từ ngày trước
  */
 export const isOrderActiveOrToday = (order: Order): boolean => {
-  if (
-    order.status === OrderStatus.ASSIGNED ||
-    order.status === OrderStatus.DELIVERING ||
-    order.status === OrderStatus.ARRIVED
-  ) {
-    return true;
-  }
-  const dateObj = parseFlexibleDate(order.createdAt, order.id);
+  if (isOrderUnfinished(order)) return true;
+  const dateObj = getOrderBusinessDate(order);
   if (!dateObj) return true;
   return isTodayDate(dateObj);
 };
@@ -219,3 +267,52 @@ export const formatPaymentMethod = (method?: string | null): string => {
   if (upper === 'QR' || upper === 'VIETQR') return 'Mã QR';
   return 'Tiền mặt';
 };
+
+/** CK / QR đi thẳng vào tài khoản công ty, tài xế không cầm tiền mặt */
+export const isBankPaymentMethod = (method?: string | null): boolean => {
+  const upper = String(method || '').toUpperCase().trim();
+  return upper === 'TRANSFER' || upper === 'BANK_TRANSFER' || upper === 'QR' || upper === 'VIETQR';
+};
+
+export const getOrderPaymentMethod = (order: Order): string =>
+  String(order.codTransaction?.method || order.paymentMethod || PaymentMethod.CASH);
+
+/**
+ * Tổng hợp tiền đã thu của danh sách đơn: tổng thu, phần tiền mặt (tài xế đang giữ) và phần CK/QR (đã vào tài khoản)
+ */
+export const summarizeCollections = (orders: Order[]) => {
+  let total = 0;
+  let cash = 0;
+  let bank = 0;
+  let orderValue = 0;
+  let delivered = 0;
+  for (const o of orders) {
+    const cod = getOrderActualCOD(o);
+    if (cod === null) continue;
+    delivered += 1;
+    orderValue += Number(o.orderValue) || 0;
+    total += cod;
+    if (isBankPaymentMethod(getOrderPaymentMethod(o))) bank += cod;
+    else cash += cod;
+  }
+  return { delivered, orderValue, total, cash, bank };
+};
+
+/** Tiền mặt trong một báo cáo nộp ca (báo cáo cũ chưa tách thì coi toàn bộ là tiền mặt) */
+export const getShiftReportCash = (r: any): number => {
+  const cash = r?.totalCash;
+  if (cash !== undefined && cash !== null && cash !== '' && !isNaN(Number(cash))) return Number(cash);
+  return Number(r?.totalCOD) || 0;
+};
+
+export const getShiftReportBank = (r: any): number => {
+  const bank = r?.totalBank;
+  if (bank !== undefined && bank !== null && bank !== '' && !isNaN(Number(bank))) return Number(bank);
+  return Math.max(0, (Number(r?.totalCOD) || 0) - getShiftReportCash(r));
+};
+
+/** Tiền mặt tài xế thực nộp = tiền mặt thu hộ - phí phát sinh đã ứng (âm nghĩa là công ty phải hoàn cho tài xế) */
+export const getShiftReportNetCash = (r: any): number => getShiftReportCash(r) - (Number(r?.additionalFee) || 0);
+
+export const isShiftReportConfirmed = (r: any): boolean =>
+  r?.status === 'Đã xác nhận' || r?.status === 'CONFIRMED' || r?.rawStatus === 'CONFIRMED';

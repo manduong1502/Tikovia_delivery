@@ -50,6 +50,17 @@ const saveLocalCustomers = () => {
   } catch {}
 };
 
+/** Xóa dữ liệu lưu tạm trên máy (gọi khi đăng xuất / hết phiên) */
+export const clearLocalCache = () => {
+  localOrders = [];
+  localCustomers = [];
+  syncingOrders.clear();
+  try {
+    localStorage.removeItem(ORDERS_STORAGE_KEY);
+    localStorage.removeItem(CUSTOMERS_STORAGE_KEY);
+  } catch {}
+};
+
 // --- HELPER: CALL GOOGLE SCRIPT (FALLBACK) ---
 const callGoogleScript = async (action: string, data?: any) => {
   if (!APP_CONFIG.GOOGLE_SCRIPT_URL) throw new Error('No Google Script URL');

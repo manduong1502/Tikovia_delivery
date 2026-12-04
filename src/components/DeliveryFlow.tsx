@@ -321,6 +321,17 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
       return;
     }
 
+    // Thu lệch so với giá trị đơn (thu thiếu / khách trả thêm / gõ nhầm số 0) thì bắt xác nhận lại trước khi chốt tiền
+    const expected = Number(order.orderValue) || 0;
+    if (collected !== expected) {
+      const diff = collected - expected;
+      const msg =
+        diff < 0
+          ? `Số tiền thu (${collected.toLocaleString()}đ) THIẾU ${Math.abs(diff).toLocaleString()}đ so với giá trị đơn (${expected.toLocaleString()}đ).\nKhách còn nợ lại phần thiếu. Xác nhận hoàn tất?`
+          : `Số tiền thu (${collected.toLocaleString()}đ) NHIỀU HƠN ${diff.toLocaleString()}đ so với giá trị đơn (${expected.toLocaleString()}đ).\nKiểm tra lại có gõ nhầm không. Xác nhận hoàn tất?`;
+      if (!window.confirm(msg)) return;
+    }
+
     if (order.driverId) removeDriverLocation(order.driverId);
 
     const deliveryTime = new Date(order.proofOfDelivery?.timestamp || Date.now());
@@ -936,8 +947,21 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
                         const raw = e.target.value.replace(/\D/g, '');
                         setCollectedAmount(raw ? parseInt(raw, 10).toLocaleString('en-US') : '');
                       }}
-                      className="w-full p-3 border border-gray-300 rounded-xl font-mono text-lg focus:ring-2 focus:ring-green-500 outline-none bg-white text-black font-bold"
+                      className="w-full p-3 border border-gray-300 rounded-xl tabular-nums text-lg focus:ring-2 focus:ring-green-500 outline-none bg-white text-black font-bold"
                     />
+                    {(() => {
+                      const typed = parseInt(String(collectedAmount).replace(/\D/g, ''), 10);
+                      if (isNaN(typed)) return null;
+                      const diff = typed - (Number(order.orderValue) || 0);
+                      if (diff === 0) return null;
+                      return (
+                        <p className={`mt-1.5 text-xs font-semibold tabular-nums ${diff < 0 ? 'text-red-600' : 'text-amber-700'}`}>
+                          {diff < 0
+                            ? `Thu thiếu ${Math.abs(diff).toLocaleString()}đ so với giá trị đơn`
+                            : `Thu nhiều hơn ${diff.toLocaleString()}đ so với giá trị đơn`}
+                        </p>
+                      );
+                    })()}
                   </div>
 
                   <div className="mb-5">

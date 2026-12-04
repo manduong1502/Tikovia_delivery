@@ -3,8 +3,19 @@ import fs from 'fs';
 import path from 'path';
 import { Request, Response, NextFunction } from 'express';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'tikovia-jwt-super-secret-2026-prod';
-const DRIVER_SHARED_SECRET = process.env.DRIVER_SHARED_SECRET || 'tikovia-driver-secure-key-2026-change-me';
+// Khóa ký JWT phải đặt riêng trên máy chủ (file .env), KHÔNG dùng giá trị mặc định nằm công khai trong mã nguồn
+const PUBLIC_DEFAULT_JWT_SECRETS = new Set(['tikovia-jwt-super-secret-2026-prod', '']);
+const RAW_JWT_SECRET = (process.env.JWT_SECRET || '').trim();
+const JWT_SECRET =
+  RAW_JWT_SECRET && !PUBLIC_DEFAULT_JWT_SECRETS.has(RAW_JWT_SECRET) && RAW_JWT_SECRET.length >= 24
+    ? RAW_JWT_SECRET
+    : (() => {
+        console.warn(
+          '⚠️  JWT_SECRET chưa được cấu hình đủ mạnh (>= 24 ký tự, không dùng giá trị mặc định). ' +
+            'Đang dùng khóa ngẫu nhiên tạm thời: mọi người sẽ phải đăng nhập lại mỗi khi máy chủ khởi động lại.'
+        );
+        return crypto.randomBytes(48).toString('hex');
+      })();
 
 export interface AuthTokenPayload {
   id: string;
@@ -94,7 +105,9 @@ export const verifyToken = (token: string): AuthTokenPayload | null => {
       .replace(/\+/g, '-')
       .replace(/\//g, '_');
 
-    if (signature !== expectedSig) return null;
+    if (signature.length !== expectedSig.length || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSig))) {
+      return null;
+    }
     const payload = JSON.parse(base64UrlDecode(payloadB64)) as AuthTokenPayload;
     if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) {
       return null;
@@ -145,45 +158,69 @@ export const clearLoginFailures = (req: Request) => {
 };
 
 export const extractAuthUser = (req: Request): AuthTokenPayload | null => {
+  if ((req as any).user) return (req as any).user as AuthTokenPayload;
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   if (!token) return null;
-
-  // Hỗ trợ cả JWT Token mới và DRIVER_SHARED_SECRET (để tương thích với PWA cũ đang cache)
-  const verified = verifyToken(token);
-  if (verified) return verified;
-
-  if (token === DRIVER_SHARED_SECRET) {
-    return {
-      id: 'legacy-client',
-      username: 'legacy',
-      role: 'LEGACY_SHARED',
-      exp: Math.floor(Date.now() / 1000) + 3600
-    };
-  }
-  return null;
+  // Chỉ chấp nhận JWT do máy chủ ký. Khóa dùng chung cũ (DRIVER_SHARED_SECRET) đã bị loại bỏ vì nằm công khai trong mã nguồn.
+  return verifyToken(token);
 };
 
-export const requireAuth = (req: Request, res: Response, next: NextFunction) => {
-  const user = extractAuthUser(req);
-  if (!user) {
+type UserLookup = (id: string) => Promise<{ id: string; username: string; fullName: string; role: string; status?: string } | null>;
+let lookupUserById: UserLookup | null = null;
+
+/** Đăng ký hàm tra cứu tài khoản trong DB (tránh phụ thuộc vòng giữa security và orderService) */
+export const registerUserLookup = (fn: UserLookup) => {
+  lookupUserById = fn;
+};
+
+/**
+ * Bắt buộc đăng nhập. Mỗi request đều đối chiếu lại tài khoản trong DB:
+ * tài khoản bị khóa / bị xóa / bị đổi vai trò có hiệu lực ngay, không chờ token hết hạn.
+ */
+export const requireAuth = async (req: Request, res: Response, next: NextFunction) => {
+  const tokenUser = extractAuthUser(req);
+  if (!tokenUser) {
+    res.setHeader('X-Auth-State', 'expired');
     return res.status(401).json({ error: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.' });
   }
-  (req as any).user = user;
-  next();
+  try {
+    if (lookupUserById) {
+      const dbUser = await lookupUserById(tokenUser.id);
+      if (!dbUser) {
+        res.setHeader('X-Auth-State', 'expired');
+        return res.status(401).json({ error: 'Tài khoản không còn tồn tại trên hệ thống.' });
+      }
+      if (dbUser.status && dbUser.status !== 'ACTIVE') {
+        res.setHeader('X-Auth-State', 'locked');
+        return res.status(403).json({ error: 'Tài khoản của bạn đã bị khóa bởi Quản trị viên.' });
+      }
+      (req as any).user = {
+        ...tokenUser,
+        username: dbUser.username,
+        fullName: dbUser.fullName,
+        role: dbUser.role
+      };
+    } else {
+      (req as any).user = tokenUser;
+    }
+    next();
+  } catch (err) {
+    console.error('Auth lookup error:', err);
+    return res.status(500).json({ error: 'Lỗi kiểm tra phiên đăng nhập' });
+  }
 };
 
 export const requireRoles = (...allowedRoles: string[]) => {
   return (req: Request, res: Response, next: NextFunction) => {
-    const user = extractAuthUser(req);
+    const user = (req as any).user as AuthTokenPayload | undefined;
     if (!user) {
       return res.status(401).json({ error: 'Yêu cầu đăng nhập.' });
     }
-    if (user.role !== 'LEGACY_SHARED' && !allowedRoles.includes(user.role)) {
+    if (!allowedRoles.includes(user.role)) {
       return res.status(403).json({ error: 'Bạn không có quyền thực hiện thao tác này.' });
     }
-    (req as any).user = user;
     next();
   };
 };

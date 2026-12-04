@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Order, OrderStatus, isTodayDate, getOrderActualCOD } from '../types';
+import { Order, OrderStatus, isTodayDate, getOrderActualCOD, summarizeCollections, getShiftReportNetCash, isShiftReportConfirmed } from '../types';
 import { getCurrentUser, submitShiftReport, getShiftReports } from '../services/authService';
 import CameraCapture from './CameraCapture';
 
@@ -83,21 +83,12 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
 
   const totalDelivered = unsubmittedOrders.length;
   const totalOrderValue = currentOrders.reduce((sum, o) => sum + (Number(o.orderValue) || 0), 0);
-  const unsubmittedOrderValue = unsubmittedOrders.reduce((sum, o) => sum + (Number(o.orderValue) || 0), 0);
-
-  const totalCOD = unsubmittedOrders.reduce((sum, o) => {
-    const cod = getOrderActualCOD(o);
-    return sum + (cod !== null ? cod : Number(o.orderValue) || 0);
-  }, 0);
-
-  const totalCashCOD = unsubmittedOrders.reduce((sum, o) => {
-    const m = String(o.paymentMethod || o.codTransaction?.method || 'CASH').toUpperCase();
-    if (m === 'TRANSFER' || m === 'BANK_TRANSFER' || m === 'QR' || m === 'VIETQR') return sum;
-    const cod = getOrderActualCOD(o);
-    return sum + (cod !== null ? cod : Number(o.orderValue) || 0);
-  }, 0);
-
-  const totalBankCOD = Math.max(0, totalCOD - totalCashCOD);
+  const unsubmittedSummary = summarizeCollections(unsubmittedOrders);
+  const unsubmittedOrderValue = unsubmittedSummary.orderValue;
+  // Thu hộ = tổng tiền khách trả; Tiền mặt = phần tài xế đang cầm phải nộp; CK/QR = đã vào tài khoản công ty
+  const totalCOD = unsubmittedSummary.total;
+  const totalCashCOD = unsubmittedSummary.cash;
+  const totalBankCOD = unsubmittedSummary.bank;
 
   useEffect(() => {
     const activeRoutes = Array.from(
@@ -225,7 +216,12 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
       return;
     }
 
-    if (!window.confirm('Bạn có chắc muốn gửi báo cáo doanh thu tuyến lên hệ thống?')) return;
+    const netCashToHand = totalCashCOD - parsedFee;
+    const confirmText =
+      netCashToHand >= 0
+        ? `Xác nhận gửi báo cáo ${totalDelivered} đơn:\n- Tiền mặt nộp Kế toán: ${netCashToHand.toLocaleString()}đ\n- CK/QR (đã vào tài khoản): ${totalBankCOD.toLocaleString()}đ`
+        : `Xác nhận gửi báo cáo ${totalDelivered} đơn:\n- Phí phát sinh lớn hơn tiền mặt đang giữ, công ty cần hoàn cho bạn ${Math.abs(netCashToHand).toLocaleString()}đ\n- CK/QR (đã vào tài khoản): ${totalBankCOD.toLocaleString()}đ`;
+    if (!window.confirm(confirmText)) return;
 
     setIsSubmitting(true);
     setSubmitMessage(null);
@@ -251,11 +247,16 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
             const remainder = Math.max(0, totalCOD - matchedSum);
             const zeroItems = rawList.filter((item) => item.cod === 0);
             if (remainder > 0 && zeroItems.length > 0) {
-              const splitShare = Math.round(remainder / zeroItems.length);
-              return rawList.map((item) => ({
-                ...item,
-                cod: item.cod > 0 ? item.cod : splitShare
-              }));
+              // Chia phần còn lại cho các tuyến chưa khớp, tuyến cuối nhận phần lẻ để tổng luôn khớp tuyệt đối
+              const baseShare = Math.floor(remainder / zeroItems.length);
+              let zeroIndex = 0;
+              return rawList.map((item) => {
+                if (item.cod > 0) return item;
+                zeroIndex += 1;
+                const share =
+                  zeroIndex === zeroItems.length ? remainder - baseShare * (zeroItems.length - 1) : baseShare;
+                return { ...item, cod: share };
+              });
             }
             return rawList;
           })();
@@ -269,6 +270,8 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
       totalDelivered,
       totalOrderValue: unsubmittedOrderValue,
       totalCOD,
+      totalCash: totalCashCOD,
+      totalBank: totalBankCOD,
       additionalFee: parsedFee,
       feeNote,
       feeImage,
@@ -279,10 +282,12 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
     };
 
     try {
-      await submitShiftReport(payload);
+      const saved: any = await submitShiftReport(payload);
+      const actuallySettled: string[] =
+        saved && Array.isArray(saved.orderIds) && saved.orderIds.length > 0 ? saved.orderIds : orderIdsToSettle;
 
       const todayStrToSave = new Date().toDateString();
-      const newSubmittedIds = Array.from(new Set([...submittedOrderIds, ...orderIdsToSettle]));
+      const newSubmittedIds = Array.from(new Set([...submittedOrderIds, ...actuallySettled]));
       localStorage.setItem(
         'tikovia_submitted_orders',
         JSON.stringify({
@@ -291,7 +296,14 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
         })
       );
 
-      setSubmitMessage({ type: 'success', text: 'Đã gửi báo cáo chốt tuyến thành công!' });
+      const skipped = saved && Array.isArray(saved.skippedOrderIds) ? saved.skippedOrderIds.length : 0;
+      setSubmitMessage({
+        type: 'success',
+        text:
+          skipped > 0
+            ? `Đã gửi báo cáo ${actuallySettled.length} đơn. ${skipped} đơn đã được nộp trước đó nên không tính lại.`
+            : 'Đã gửi báo cáo chốt tuyến thành công!'
+      });
       setAdditionalFee('');
       setFeeNote('');
       setFeeImage('');
@@ -300,11 +312,12 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
 
       loadMyReports();
       if (onSubmitted) onSubmitted();
-    } catch {
+    } catch (err: any) {
       setSubmitMessage({
         type: 'error',
-        text: 'Không thể gửi báo cáo. Vui lòng kiểm tra kết nối mạng.'
+        text: err?.message || 'Không thể gửi báo cáo. Vui lòng kiểm tra kết nối mạng.'
       });
+      if (onSubmitted) onSubmitted();
     } finally {
       setIsSubmitting(false);
     }
@@ -320,25 +333,31 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
   }
 
   const parsedFeePreview = parseInt(String(additionalFee).replace(/\D/g, ''), 10) || 0;
-  const netHandover = Math.max(0, totalCOD - parsedFeePreview);
+  // Tài xế chỉ cầm tiền mặt; phí phát sinh đã ứng được trừ vào tiền mặt. Âm = công ty phải hoàn lại cho tài xế
+  const netCashHandover = totalCashCOD - parsedFeePreview;
 
   return (
     <div className="p-4 space-y-5 pb-24">
       <div className="flex items-center justify-between">
         <h2 className="text-2xl font-bold text-gray-800">Kết thúc tuyến</h2>
-        <span className="bg-blue-100 text-blue-800 text-[10px] font-bold px-2.5 py-1 rounded-full whitespace-nowrap">
+        <span className="bg-blue-100 text-blue-800 text-[11px] font-bold px-2.5 py-1 rounded-full whitespace-nowrap">
           Đối soát COD
         </span>
       </div>
 
       {/* Thẻ Tổng quan */}
       <div className="bg-blue-600 rounded-2xl p-5 text-white shadow-sm relative overflow-hidden tabular-nums">
-        <p className="text-blue-100 text-xs font-medium mb-1">Tiền COD chưa nộp (Thực thu)</p>
+        <p className="text-blue-100 text-xs font-medium mb-1">
+          {netCashHandover >= 0 ? 'Tiền mặt cần nộp Kế toán' : 'Công ty cần hoàn cho bạn'}
+        </p>
         <div className="text-3xl font-bold tracking-tight mb-2">
-          {totalCOD.toLocaleString()} <span className="text-base font-normal text-blue-200">đ</span>
+          {Math.abs(netCashHandover).toLocaleString()} <span className="text-base font-normal text-blue-200">đ</span>
         </div>
         {totalCOD > 0 && (
           <div className="flex flex-wrap gap-2 text-xs font-semibold text-blue-100 mb-2">
+            <span className="bg-white/15 px-2.5 py-1 rounded-lg">
+              Tổng thu hộ: <b>{totalCOD.toLocaleString()}đ</b>
+            </span>
             <span className="bg-white/15 px-2.5 py-1 rounded-lg">
               Tiền mặt: <b>{totalCashCOD.toLocaleString()}đ</b>
             </span>
@@ -347,10 +366,14 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
             </span>
           </div>
         )}
+        {totalBankCOD > 0 && (
+          <div className="text-xs text-blue-100 mb-2">
+            CK / QR đã vào tài khoản công ty nên không cần nộp tiền mặt phần này.
+          </div>
+        )}
         {parsedFeePreview > 0 && (
           <div className="text-xs text-emerald-200 font-bold mb-3">
-            Thực nộp sau trừ phí ({parsedFeePreview.toLocaleString()}đ):{' '}
-            <span className="underline">{netHandover.toLocaleString()} đ</span>
+            Đã trừ phí phát sinh: {parsedFeePreview.toLocaleString()}đ
           </div>
         )}
 
@@ -605,7 +628,9 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
             ? 'Đang xử lý...'
             : totalDelivered === 0
             ? 'Đã nộp hết đơn hoàn thành hôm nay'
-            : `Gửi doanh thu (${netHandover.toLocaleString()}đ) lên Kế toán`}
+            : netCashHandover >= 0
+            ? `Gửi báo cáo • Nộp ${netCashHandover.toLocaleString()}đ tiền mặt`
+            : `Gửi báo cáo • Công ty hoàn ${Math.abs(netCashHandover).toLocaleString()}đ`}
         </button>
       </div>
 
@@ -615,8 +640,8 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
           <h3 className="font-bold text-gray-800 text-sm">Lịch sử nộp tiền hôm nay ({myTodayReports.length})</h3>
           <div className="space-y-2">
             {myTodayReports.map((rep: any) => {
-              const isConfirmed = rep.status === 'Đã xác nhận' || rep.rawStatus === 'CONFIRMED';
-              const net = (Number(rep.totalCOD) || 0) - (Number(rep.additionalFee) || 0);
+              const isConfirmed = isShiftReportConfirmed(rep);
+              const net = getShiftReportNetCash(rep);
               return (
                 <div
                   key={rep.id}
@@ -624,8 +649,8 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
                 >
                   <div>
                     <div className="font-bold text-gray-800 text-xs">{rep.shiftName}</div>
-                    <div className="text-[11px] text-gray-500 mt-0.5">
-                      Thực nộp: <b className="text-blue-600">{net.toLocaleString()}đ</b> ({rep.totalDelivered} đơn)
+                    <div className="text-xs text-gray-500 mt-0.5 tabular-nums">
+                      {net >= 0 ? 'Tiền mặt nộp' : 'Công ty hoàn'}: <b className="text-blue-600">{Math.abs(net).toLocaleString()}đ</b> ({rep.totalDelivered} đơn)
                     </div>
                   </div>
                   <span

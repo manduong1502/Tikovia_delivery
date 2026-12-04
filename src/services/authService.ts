@@ -15,12 +15,51 @@ export const getCurrentUser = (): User | null => {
 
 export const getAuthHeaders = (): Record<string, string> => {
   const user = getCurrentUser();
-  const token = user?.token || APP_CONFIG.DRIVER_SHARED_SECRET || 'tikovia-driver-secure-key-2026-change-me';
-  return {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${token}`
-  };
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  // Chỉ gửi token đăng nhập thật của người dùng; không còn khóa dùng chung
+  if (user?.token) headers.Authorization = `Bearer ${user.token}`;
+  return headers;
 };
+
+// ==========================================================
+// TỰ ĐĂNG XUẤT KHI PHIÊN HẾT HẠN / TÀI KHOẢN BỊ KHÓA
+// ==========================================================
+let sessionExpiredHandler: ((message: string) => void) | null = null;
+let sessionExpiredNotified = false;
+
+export const setSessionExpiredHandler = (handler: ((message: string) => void) | null) => {
+  sessionExpiredHandler = handler;
+  sessionExpiredNotified = false;
+};
+
+const notifySessionExpired = (message: string) => {
+  if (sessionExpiredNotified) return;
+  sessionExpiredNotified = true;
+  localStorage.removeItem(CURRENT_USER_KEY);
+  sessionStorage.removeItem(CURRENT_USER_KEY);
+  if (sessionExpiredHandler) sessionExpiredHandler(message);
+};
+
+if (typeof window !== 'undefined' && !(window as any).__tikoviaFetchGuard) {
+  (window as any).__tikoviaFetchGuard = true;
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const res = await originalFetch(input, init);
+    try {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+      const isApi = url.includes('/api/') && !url.includes('/api/auth/login');
+      if (isApi && getCurrentUser()) {
+        const authState = res.headers.get('X-Auth-State');
+        if (res.status === 401) {
+          notifySessionExpired('Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
+        } else if (res.status === 403 && authState === 'locked') {
+          notifySessionExpired('Tài khoản của bạn đã bị khóa bởi Quản trị viên.');
+        }
+      }
+    } catch {}
+    return res;
+  };
+}
 
 const fetchAuthAPI = async (method: string, action: string, data?: any) => {
   if (!SCRIPT_URL) throw new Error('Chưa cấu hình GOOGLE_SCRIPT_URL');
@@ -123,13 +162,21 @@ export const logout = (): Promise<void> => {
   return new Promise((resolve) => {
     localStorage.removeItem(CURRENT_USER_KEY);
     sessionStorage.removeItem(CURRENT_USER_KEY);
+    // Xóa dữ liệu đơn / khách hàng lưu tạm trên máy để người dùng sau không thấy dữ liệu của người trước
+    localStorage.removeItem('smartlogistics_orders_db');
+    localStorage.removeItem('smartlogistics_customers_db');
+    localStorage.removeItem('tikovia_submitted_orders');
     resolve();
   });
 };
 
 export const verifyActiveSession = async (): Promise<{ active: boolean; reason?: string }> => {
   const user = getCurrentUser();
-  if (!user || !user.token || !isServerMode()) return { active: true };
+  if (!user || !isServerMode()) return { active: true };
+  if (!user.token) {
+    // Phiên cũ không có token (bản app trước khi nâng cấp bảo mật) => bắt đăng nhập lại
+    return { active: false, reason: 'Hệ thống vừa nâng cấp bảo mật. Vui lòng đăng nhập lại.' };
+  }
   try {
     const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/auth/me`, {
       headers: getAuthHeaders()
@@ -253,6 +300,26 @@ export const deleteUser = async (id: string): Promise<void> => {
 };
 
 // 4. BÁO CÁO CHỐT CA / NỘP TUYẾN
+
+/**
+ * Ghi dữ liệu tiền (nộp ca, xác nhận, khoản chi, chốt sổ) lên máy chủ.
+ * Máy chủ là nguồn dữ liệu gốc: lỗi thì báo cho người dùng gửi lại, không âm thầm ghi sang Google Sheets.
+ */
+const serverMoneyWrite = async (path: string, method: 'POST' | 'PUT', body: any, defaultError: string) => {
+  let res: Response;
+  try {
+    res = await fetch(`${APP_CONFIG.API_BASE_URL}${path}`, {
+      method,
+      headers: getAuthHeaders(),
+      body: JSON.stringify(body)
+    });
+  } catch {
+    throw new Error('Mất kết nối tới máy chủ. Vui lòng kiểm tra mạng rồi thử lại.');
+  }
+  if (res.ok) return await res.json();
+  const errBody = await res.json().catch(() => ({}));
+  throw new Error(errBody.error || defaultError);
+};
 export const getShiftReports = async () => {
   if (isServerMode()) {
     try {
@@ -272,18 +339,7 @@ export const getShiftReports = async () => {
 
 export const submitShiftReport = async (payload: any) => {
   if (isServerMode()) {
-    try {
-      const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/shifts`, {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify(payload)
-      });
-      if (res.ok) {
-        return await res.json();
-      }
-    } catch (svErr) {
-      console.warn('Server shift submit error, falling back to Google Sheets:', svErr);
-    }
+    return serverMoneyWrite('/api/shifts', 'POST', payload, 'Máy chủ chưa ghi nhận báo cáo. Vui lòng thử lại.');
   }
 
   if (isGoogleMode()) {
@@ -304,18 +360,12 @@ export const confirmShiftReport = async (reportId: string, confirmedBy?: string)
   const confirmer = confirmedBy || currentUser?.fullName || 'Kế Toán';
 
   if (isServerMode()) {
-    try {
-      const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/shifts/confirm`, {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ reportId, confirmedBy: confirmer })
-      });
-      if (res.ok) {
-        return await res.json();
-      }
-    } catch (e) {
-      console.warn('Backend confirmShiftReport error, falling back:', e);
-    }
+    return serverMoneyWrite(
+      '/api/shifts/confirm',
+      'POST',
+      { reportId, confirmedBy: confirmer },
+      'Máy chủ chưa ghi nhận xác nhận nộp ca.'
+    );
   }
   const result = await fetchAuthAPI('POST', 'confirmShiftReport', { reportId, confirmedBy: confirmer });
   if (result.status === 'error') throw new Error(result.message || 'Lỗi khi xác nhận');
@@ -342,18 +392,7 @@ export const getExpenses = async () => {
 
 export const saveExpenses = async (expenses: any[], accountantName: string) => {
   if (isServerMode()) {
-    try {
-      const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/expenses`, {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ expenses, accountantName })
-      });
-      if (res.ok) {
-        return await res.json();
-      }
-    } catch (e) {
-      console.warn('Backend saveExpenses error, falling back:', e);
-    }
+    return serverMoneyWrite('/api/expenses', 'POST', { expenses, accountantName }, 'Máy chủ chưa lưu được khoản chi.');
   }
   const payload = { expenses, accountantName };
   const result = await fetchAuthAPI('POST', 'saveExpenses', payload);
@@ -395,24 +434,14 @@ export const saveDailySummary = async (data: {
   totalChi: number;
   currentBalance: number;
   accountantName: string;
+  calcVersion?: number;
 }) => {
   const normalizedData = {
     ...data,
     reportDate: data.reportDate || data.date
   };
   if (isServerMode()) {
-    try {
-      const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/summaries`, {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify(normalizedData)
-      });
-      if (res.ok) {
-        return await res.json();
-      }
-    } catch (e) {
-      console.warn('Backend saveDailySummary error, falling back to Google Sheet:', e);
-    }
+    return serverMoneyWrite('/api/summaries', 'POST', normalizedData, 'Máy chủ chưa lưu được chốt sổ.');
   }
 
   if (isGoogleMode()) {

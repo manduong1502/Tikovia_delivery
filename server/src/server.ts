@@ -47,6 +47,8 @@ const ensureDatabaseMigrations = async () => {
 
       ALTER TABLE shift_reports ADD COLUMN IF NOT EXISTS order_ids JSONB DEFAULT '[]'::jsonb;
       ALTER TABLE shift_reports ADD COLUMN IF NOT EXISTS route_breakdown JSONB DEFAULT '[]'::jsonb;
+      ALTER TABLE shift_reports ADD COLUMN IF NOT EXISTS total_cash NUMERIC(15, 2);
+      ALTER TABLE shift_reports ADD COLUMN IF NOT EXISTS total_bank NUMERIC(15, 2);
 
       CREATE TABLE IF NOT EXISTS daily_summaries (
         id VARCHAR(100) PRIMARY KEY,
@@ -59,6 +61,8 @@ const ensureDatabaseMigrations = async () => {
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
+      ALTER TABLE daily_summaries ADD COLUMN IF NOT EXISTS calc_version INT DEFAULT 1;
+      CREATE INDEX IF NOT EXISTS idx_orders_shift_report_id ON orders(shift_report_id);
 
       CREATE TABLE IF NOT EXISTS geo_cache (
         cache_key VARCHAR(255) PRIMARY KEY,

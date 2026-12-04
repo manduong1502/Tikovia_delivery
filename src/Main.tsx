@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { getOrders, createOrder, deleteOrder } from './services/mockDb';
-import { getCurrentUser, logout, verifyActiveSession } from './services/authService';
+import { getOrders, createOrder, deleteOrder, clearLocalCache } from './services/mockDb';
+import { getCurrentUser, logout, verifyActiveSession, setSessionExpiredHandler } from './services/authService';
 import { Order, OrderStatus, User, UserRole, isOrderActiveOrToday, isTodayDate, getOrderActualCOD } from './types';
 import { isGoogleMode, isServerMode } from '../config';
 import DeliveryFlow from './components/DeliveryFlow';
@@ -94,6 +94,20 @@ const App: React.FC = () => {
     }
   }, []);
 
+  // Máy chủ báo phiên hết hạn / tài khoản bị khóa ở bất kỳ thao tác nào => đưa về màn đăng nhập
+  useEffect(() => {
+    setSessionExpiredHandler((message) => {
+      clearLocalCache();
+      setUser(null);
+      setView('LIST');
+      setOrders([]);
+      setActiveOrder(null);
+      setIsLoading(false);
+      setTimeout(() => alert(message), 50);
+    });
+    return () => setSessionExpiredHandler(null);
+  }, []);
+
   const refreshData = useCallback(async (silent = false) => {
     if (!silent) setIsLoading(true);
     try {
@@ -146,6 +160,7 @@ const App: React.FC = () => {
 
   const handleLogout = async () => {
     await logout();
+    clearLocalCache();
     setUser(null);
     setView('LIST');
     setOrders([]);
@@ -293,6 +308,8 @@ const App: React.FC = () => {
           onBack={() => {
             setActiveOrder(null);
             setView('LIST');
+            // Làm mới ngay để đơn vừa bị tài xế khác nhận / vừa cập nhật hiển thị đúng
+            refreshData(true);
           }}
         />
       );
@@ -402,7 +419,12 @@ const App: React.FC = () => {
                         </div>
                         <div className="flex items-center gap-2 tabular-nums">
                           <span className="text-xs font-semibold bg-emerald-50 text-emerald-700 px-2.5 py-1 rounded-lg border border-emerald-200/80">
-                            {routeOrders.reduce((sum, o) => sum + (o.status === OrderStatus.DELIVERED ? (getOrderActualCOD(o) ?? o.orderValue ?? 0) : (o.orderValue ?? 0)), 0).toLocaleString()}đ
+                            {routeOrders.reduce((sum, o) => {
+                              // Đơn hủy không tính tiền; đơn đã giao tính số thực thu; đơn chưa giao tính số cần thu
+                              if (o.status === OrderStatus.CANCELED) return sum;
+                              if (o.status === OrderStatus.DELIVERED) return sum + (getOrderActualCOD(o) ?? o.orderValue ?? 0);
+                              return sum + (o.orderValue ?? 0);
+                            }, 0).toLocaleString()}đ
                           </span>
                           <span className="text-xs font-semibold bg-blue-50 text-blue-700 px-2.5 py-1 rounded-lg border border-blue-200/80">{routeOrders.length} đơn</span>
                         </div>

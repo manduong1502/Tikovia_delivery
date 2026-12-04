@@ -8,6 +8,7 @@
 #
 # 1. Khi vừa push code xong, muốn cập nhật nhanh code & build lại container (DÙNG THƯỜNG XUYÊN):
 #    sudo git fetch --all && sudo git reset --hard origin/main && sudo docker compose up -d --build
+#    (Lần đầu sau bản nâng cấp bảo mật phải chạy `bash deploy.sh` để tự tạo JWT_SECRET trong file .env)
 #
 # 2. Khi có sửa đổi hoặc thêm bảng mới trong database (server/schema.sql):
 #    sudo docker exec -i tiko-bizpos-db psql -U tikovia -d tikovia_delivery < server/schema.sql
@@ -28,6 +29,18 @@ echo "=========================================="
 sudo git config --global --add safe.directory "$DIR" || true
 sudo git fetch --all
 sudo git reset --hard origin/main
+
+echo "=========================================="
+echo "🔐 1b. KIỂM TRA KHÓA BẢO MẬT (.env)"
+echo "=========================================="
+# File .env chỉ nằm trên máy chủ (đã có trong .gitignore), không bao giờ đẩy lên GitHub
+if [ ! -f .env ] || ! grep -q '^JWT_SECRET=' .env; then
+  echo "Chưa có JWT_SECRET -> tự tạo khóa ngẫu nhiên 64 ký tự vào file .env"
+  echo "JWT_SECRET=$(openssl rand -hex 32)" | sudo tee -a .env > /dev/null
+  sudo chmod 600 .env
+else
+  echo "Đã có JWT_SECRET trong .env (giữ nguyên)"
+fi
 
 echo "=========================================="
 echo "🗄️ 2. KHỞI TẠO / CẬP NHẬT DATABASE POSTGRESQL"
