@@ -78,6 +78,55 @@ const ensureDatabaseMigrations = async () => {
         display_name TEXT,
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
+
+      -- Làm sạch dữ liệu lịch sử đã đồng bộ từ Google Sheets:
+      -- 1) Đánh dấu đã tất toán cho các đơn DELIVERED của những ngày cũ để không tràn sang ca mới
+      UPDATE orders
+      SET is_settled = TRUE
+      WHERE status = 'DELIVERED'
+        AND COALESCE(is_settled, FALSE) = FALSE
+        AND created_at < (date_trunc('day', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh') AT TIME ZONE 'Asia/Ho_Chi_Minh')
+        AND (
+          pod_timestamp IS NULL
+          OR pod_timestamp < EXTRACT(EPOCH FROM (date_trunc('day', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh') AT TIME ZONE 'Asia/Ho_Chi_Minh')) * 1000
+        );
+
+      -- 2) Xóa tọa độ giả mặc định TP.HCM (10.762622, 106.660172) do script KiotViet gán cứng
+      UPDATE orders
+      SET lat = NULL, lng = NULL
+      WHERE lat IS NOT NULL
+        AND lng IS NOT NULL
+        AND ABS(lat - 10.762622) < 0.005
+        AND ABS(lng - 106.660172) < 0.005;
+
+      UPDATE customers
+      SET lat = NULL, lng = NULL
+      WHERE lat IS NOT NULL
+        AND lng IS NOT NULL
+        AND ABS(lat - 10.762622) < 0.005
+        AND ABS(lng - 106.660172) < 0.005;
+
+      -- 3) Khôi phục số 0 đầu cho SĐT 9 số bị mất (VD: 975977617 -> 0975977617), xóa dấu chấm thừa và tách SĐT ghi trong tên KH
+      UPDATE orders
+      SET customer_phone = '0' || REGEXP_REPLACE(customer_phone, '[^0-9]', '', 'g')
+      WHERE customer_phone IS NOT NULL
+        AND REGEXP_REPLACE(customer_phone, '[^0-9]', '', 'g') ~ '^[35789][0-9]{8}$';
+
+      UPDATE orders
+      SET customer_phone = REGEXP_REPLACE(customer_phone, '[^0-9+]', '', 'g')
+      WHERE customer_phone IS NOT NULL
+        AND customer_phone ~ '[^0-9+]'
+        AND REGEXP_REPLACE(customer_phone, '[^0-9]', '', 'g') ~ '^0[0-9]{9,10}$';
+
+      UPDATE orders
+      SET customer_phone = SUBSTRING(customer_name FROM '(0[35789][0-9]{8})')
+      WHERE (customer_phone IS NULL OR customer_phone = '')
+        AND customer_name ~ '0[35789][0-9]{8}';
+
+      UPDATE customers
+      SET phone = '0' || REGEXP_REPLACE(phone, '[^0-9]', '', 'g')
+      WHERE phone IS NOT NULL
+        AND REGEXP_REPLACE(phone, '[^0-9]', '', 'g') ~ '^[35789][0-9]{8}$';
     `);
     console.log('✅ Database auto-migration verified successfully.');
   } catch (err) {

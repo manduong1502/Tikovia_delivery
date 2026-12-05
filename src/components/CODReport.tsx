@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Order, OrderStatus, isTodayDate, getOrderActualCOD, summarizeCollections, getShiftReportNetCash, isShiftReportConfirmed } from '../types';
+import { Order, OrderStatus, isTodayDate, getOrderBusinessDate, getOrderActualCOD, summarizeCollections, getShiftReportNetCash, isShiftReportConfirmed } from '../types';
 import { getCurrentUser, submitShiftReport, getShiftReports } from '../services/authService';
 import CameraCapture from './CameraCapture';
 
@@ -21,7 +21,13 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
   const [routeHandovers, setRouteHandovers] = useState<Array<{ id: string; name: string; image: string }>>(() => {
     try {
       const saved = localStorage.getItem(routeStorageKey);
-      return saved ? JSON.parse(saved) : [{ id: '1', name: 'Tuyến 1', image: '' }];
+      if (!saved) return [{ id: '1', name: 'Tuyến 1', image: '' }];
+      const parsed = JSON.parse(saved);
+      const todayKey = new Date().toDateString();
+      if (parsed && !Array.isArray(parsed) && parsed.date === todayKey && Array.isArray(parsed.routes)) {
+        return parsed.routes;
+      }
+      return [{ id: '1', name: 'Tuyến 1', image: '' }];
     } catch {
       return [{ id: '1', name: 'Tuyến 1', image: '' }];
     }
@@ -34,7 +40,10 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
 
   useEffect(() => {
     try {
-      localStorage.setItem(routeStorageKey, JSON.stringify(routeHandovers));
+      localStorage.setItem(
+        routeStorageKey,
+        JSON.stringify({ date: new Date().toDateString(), routes: routeHandovers })
+      );
     } catch {}
   }, [routeHandovers, routeStorageKey]);
 
@@ -56,10 +65,10 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
     loadMyReports();
   }, []);
 
-  // Lấy toàn bộ đơn hoàn tất của tài xế trong ngày hôm nay hoặc đơn đã giao nhưng chưa nộp tiền ca
+  // Chỉ lấy đơn hoàn tất trong ngày hôm nay (tự động reset mỗi ngày mới, không cộng dồn đơn lịch sử cũ)
   const currentOrders = orders.filter((o) => {
     if (o.status !== OrderStatus.DELIVERED) return false;
-    return !o.isSettled || isTodayDate(o.updatedAt || o.createdAt, o.id);
+    return isTodayDate(getOrderBusinessDate(o), o.id);
   });
 
   const todayStr = new Date().toDateString();

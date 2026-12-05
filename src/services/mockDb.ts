@@ -20,12 +20,13 @@ try {
 }
 
 const saveLocalOrders = () => {
+  // Chỉ lưu bộ nhớ đệm tối đa 150 đơn gần nhất trên trình duyệt để nhanh và không tràn bộ nhớ khi Admin tra cứu 10.000+ đơn lịch sử
+  const recentSlice = localOrders.slice(0, 150);
   try {
-    localStorage.setItem(ORDERS_STORAGE_KEY, JSON.stringify(localOrders));
+    localStorage.setItem(ORDERS_STORAGE_KEY, JSON.stringify(recentSlice));
   } catch (err) {
-    // Phòng trường hợp QuotaExceededError do ảnh Base64 cũ quá nặng: chỉ lưu 100 đơn gần nhất không kèm chuỗi Base64
     try {
-      const compact = localOrders.slice(0, 100).map((o) => ({
+      const compact = recentSlice.slice(0, 80).map((o) => ({
         ...o,
         orderImage: o.orderImage?.startsWith('data:image/') ? undefined : o.orderImage,
         proofOfDelivery: o.proofOfDelivery
@@ -98,10 +99,13 @@ export const triggerSheetSync = async (full = false): Promise<void> => {
   } catch {}
 };
 
-export const getOrders = async (): Promise<Order[]> => {
+export const getOrders = async (options?: { fullHistory?: boolean }): Promise<Order[]> => {
   if (isServerMode()) {
     try {
-      const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/orders`, {
+      const url = options?.fullHistory
+        ? `${APP_CONFIG.API_BASE_URL}/api/orders?scope=all`
+        : `${APP_CONFIG.API_BASE_URL}/api/orders`;
+      const res = await fetch(url, {
         headers: getAuthHeaders()
       });
       if (res.ok) {

@@ -36,7 +36,7 @@ export const mapOrderToFrontend = (row: any) => {
   const orderValue = parseFloat(row.total_amount || row.cod_amount || 0);
   const podTimestamp = row.pod_timestamp
     ? Number(row.pod_timestamp)
-    : new Date(row.updated_at || row.created_at || Date.now()).getTime();
+    : new Date(row.created_at || Date.now()).getTime();
 
   return {
     id: row.id,
@@ -111,15 +111,23 @@ export const orderService = {
   },
 
   async getOrdersByDriver(driverId: string) {
-    // Đơn của chính tài xế + đơn mới chưa ai nhận trong 48h gần nhất (không tải hàng chục nghìn hóa đơn KiotViet tại quầy cũ)
+    // Mỗi ngày mới (00:00 giờ Việt Nam) tự động reset: chỉ trả về đơn hôm nay của tài xế + đơn mới chưa gán của hôm nay
     const res = await query(
       `
       SELECT * FROM orders 
       WHERE driver_id = $1
+        AND (
+          created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh') AT TIME ZONE 'Asia/Ho_Chi_Minh')
+          OR (
+            status = 'DELIVERED'
+            AND pod_timestamp IS NOT NULL
+            AND pod_timestamp >= EXTRACT(EPOCH FROM (date_trunc('day', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh') AT TIME ZONE 'Asia/Ho_Chi_Minh')) * 1000
+          )
+        )
          OR (
            (driver_id IS NULL OR driver_id = '')
            AND status NOT IN ('DELIVERED', 'CANCELED')
-           AND created_at >= NOW() - INTERVAL '48 hours'
+           AND created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh') AT TIME ZONE 'Asia/Ho_Chi_Minh')
          )
       ORDER BY created_at DESC 
       LIMIT 500

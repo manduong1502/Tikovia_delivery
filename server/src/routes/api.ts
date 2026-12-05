@@ -221,12 +221,14 @@ router.post('/orders/sync-sheet', requireRoles(MANAGER, ACCOUNTANT), async (req,
 router.get('/orders', async (req, res) => {
   const me = currentUser(req);
   try {
-    // Tài xế chỉ nhận về đơn của chính mình + đơn chưa ai nhận (không tải đơn của tài xế khác về máy)
+    // Tài xế chỉ nhận về đơn hôm nay của chính mình + đơn chưa ai nhận hôm nay (reset tự động mỗi ngày)
     if (me.role === DRIVER) {
       const orders = await orderService.getOrdersByDriver(me.id);
       return res.json(orders);
     }
-    const orders = await orderService.getAllOrders();
+    // Quản lý & Kế toán: mặc định tải nhanh 1.500 đơn gần nhất; khi tra cứu lịch sử (?scope=all) trả về toàn bộ kho lưu trữ
+    const limit = req.query.scope === 'all' ? 50000 : 1500;
+    const orders = await orderService.getAllOrders(limit);
     res.json(orders);
   } catch (error) {
     console.error('Get orders error:', error);

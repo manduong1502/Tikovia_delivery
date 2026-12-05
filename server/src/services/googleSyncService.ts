@@ -114,6 +114,12 @@ function sanitizeSheetCoords(loc: any): { lat: number | null; lng: number | null
   return { lat, lng };
 }
 
+/** Mốc 00:00:00 hôm nay theo giờ Việt Nam (Asia/Ho_Chi_Minh) tính bằng ms */
+function getVietnamStartOfTodayMs(now = new Date()): number {
+  const vnDateStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' });
+  return new Date(`${vnDateStr}T00:00:00+07:00`).getTime();
+}
+
 let isPullSyncRunning = false;
 let hasCompletedFullBootstrap = false;
 
@@ -293,6 +299,7 @@ export async function syncFromGoogleSheetToPostgres(mode: 'FULL' | 'RECENT' = 'R
       const candidates = Array.from(dedupMap.values());
 
       // Chia lô 250 đơn / câu lệnh SQL để nạp 10,000+ đơn trong ~1 giây mà không nghẽn kết nối
+      const startOfTodayMs = getVietnamStartOfTodayMs();
       const BATCH_SIZE = 250;
       for (let start = 0; start < candidates.length; start += BATCH_SIZE) {
         const chunk = candidates.slice(start, start + BATCH_SIZE);
@@ -324,13 +331,18 @@ export async function syncFromGoogleSheetToPostgres(mode: 'FULL' | 'RECENT' = 'R
           const note = String(o.note ?? '');
           const { driverId, driverName } = resolveDriver(o.driverId, o.driverName);
           const podImageUrl = o.proofOfDelivery?.imageUrl ? String(o.proofOfDelivery.imageUrl) : null;
+          const podTimestamp = o.proofOfDelivery?.timestamp ? Number(o.proofOfDelivery.timestamp) || null : null;
           const orderImage = o.orderImage ? String(o.orderImage) : null;
           const routeId = cleanStr(o.routeId, 100);
           const paymentMethod = cleanStr(o.codTransaction?.method || o.paymentMethod || 'CASH', 30) || 'CASH';
+          const completedAtFormatted = cleanStr(o.completedAtFormatted, 100);
           const createdIso = parseSheetDateToISO(o.createdAt);
+          const createdMs = new Date(createdIso).getTime();
+          const isHistoricalDelivered = status === 'DELIVERED' && createdMs < startOfTodayMs;
+          const isSettled = Boolean(o.isSettled) || isHistoricalDelivered;
 
           placeholders.push(
-            `($${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},0,$${p++},$${p++},'[]'::jsonb,$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},'SYNCED',$${p++},$${p++})`
+            `($${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},0,$${p++},$${p++},'[]'::jsonb,$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},'SYNCED',$${p++},$${p++})`
           );
           values.push(
             id,
@@ -347,9 +359,12 @@ export async function syncFromGoogleSheetToPostgres(mode: 'FULL' | 'RECENT' = 'R
             driverId,
             driverName,
             podImageUrl,
+            podTimestamp,
             orderImage,
             routeId,
             paymentMethod,
+            isSettled,
+            completedAtFormatted,
             createdIso,
             createdIso
           );
@@ -360,8 +375,8 @@ export async function syncFromGoogleSheetToPostgres(mode: 'FULL' | 'RECENT' = 'R
             `INSERT INTO orders (
                id, customer_name, customer_phone, address, lat, lng,
                cod_amount, shipping_fee, total_amount, items_summary, items_detail,
-               note, status, driver_id, driver_name, pod_image_url, order_image,
-               route_id, payment_method, sync_google_status, created_at, updated_at
+               note, status, driver_id, driver_name, pod_image_url, pod_timestamp, order_image,
+               route_id, payment_method, is_settled, completed_at_formatted, sync_google_status, created_at, updated_at
              ) VALUES ${placeholders.join(',')}
              ON CONFLICT (id) DO NOTHING`,
             values

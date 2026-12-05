@@ -13,6 +13,7 @@ import {
   getOrderActualCOD,
   formatPaymentMethod,
   matchesOrderDateFilter,
+  formatOrderShortDate,
   isPlaceholderCoord
 } from '../types';
 import { createDriver, getAllUsers, updateUser, deleteUser, getCurrentUser } from '../services/authService';
@@ -73,7 +74,25 @@ const getDirectDriveUrl = (url: string | undefined | null) => {
   return url;
 };
 
-type DateFilterMode = 'TODAY' | 'YESTERDAY' | 'WEEK' | 'ALL';
+type DateFilterMode = 'TODAY' | 'YESTERDAY' | 'WEEK' | 'CUSTOM' | 'ALL';
+
+const getTodayYMD = () => {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+
+const mergeOrdersArchive = (prev: Order[], incoming: Order[]): Order[] => {
+  if (prev.length === 0 || incoming.length >= prev.length) return incoming;
+  const map = new Map<string, Order>();
+  for (const o of incoming) map.set(o.id, o);
+  for (const o of prev) {
+    if (!map.has(o.id)) map.set(o.id, o);
+  }
+  return Array.from(map.values());
+};
+
+const ADMIN_PAGE_SIZE = 100;
 
 const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrders, onBack }) => {
   const currentUser = getCurrentUser();
@@ -81,6 +100,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
   const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'MAP' | 'DRIVERS' | 'CUSTOMERS'>('OVERVIEW');
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const hasLoadedFullHistoryRef = useRef(false);
 
   // Modals
   const [showCreateOrder, setShowCreateOrder] = useState(false);
@@ -88,9 +108,12 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
 
   // Filters on Overview
   const [dateFilter, setDateFilter] = useState<DateFilterMode>('TODAY');
+  const [customFromDate, setCustomFromDate] = useState<string>(() => getTodayYMD());
+  const [customToDate, setCustomToDate] = useState<string>(() => getTodayYMD());
   const [searchQuery, setSearchQuery] = useState('');
   const [driverFilter, setDriverFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
+  const [tablePage, setTablePage] = useState(1);
 
   // Edit Order in Detail Modal
   const [isEditingOrder, setIsEditingOrder] = useState(false);
@@ -159,7 +182,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
         getAllUsers(),
         getCustomers()
       ]);
-      setOrders(latestOrders);
+      setOrders((prev) => mergeOrdersArchive(prev, latestOrders));
       setStaffList(latestStaff);
       setCustomers(latestCustomers);
     } catch (e) {
@@ -170,12 +193,33 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
   };
 
   useEffect(() => {
+    if ((dateFilter === 'CUSTOM' || dateFilter === 'ALL') && !hasLoadedFullHistoryRef.current) {
+      hasLoadedFullHistoryRef.current = true;
+      (async () => {
+        setIsRefreshing(true);
+        try {
+          const all = await getOrders({ fullHistory: true });
+          setOrders((prev) => mergeOrdersArchive(prev, all));
+        } catch (err) {
+          console.error(err);
+        } finally {
+          setIsRefreshing(false);
+        }
+      })();
+    }
+  }, [dateFilter]);
+
+  useEffect(() => {
+    setTablePage(1);
+  }, [dateFilter, customFromDate, customToDate, searchQuery, driverFilter, statusFilter]);
+
+  useEffect(() => {
     const interval = setInterval(fetchLatestData, 8000);
     return () => clearInterval(interval);
   }, []);
 
   useEffect(() => {
-    setOrders(initialOrders);
+    setOrders((prev) => mergeOrdersArchive(prev, initialOrders));
   }, [initialOrders]);
 
   useEffect(() => {
@@ -186,10 +230,11 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
   // --- BỘ LỌC ĐƠN HÀNG THÔNG MINH ---
   const filteredOrders = useMemo(() => {
     const now = new Date();
+    const customRange = { from: customFromDate, to: customToDate };
 
     return orders.filter((o) => {
-      // 1. Lọc theo ngày (đơn đã giao tính theo ngày giao để doanh thu rơi đúng ngày thu tiền; "Hôm nay" gồm cả đơn tồn)
-      if (!matchesOrderDateFilter(o, dateFilter, now)) return false;
+      // 1. Lọc theo ngày (mặc định "Hôm nay" reset sạch theo ngày mới; có thể chọn ngày cũ hoặc xem tất cả lịch sử)
+      if (!matchesOrderDateFilter(o, dateFilter, now, customRange)) return false;
 
       // 2. Lọc theo Tài xế
       if (driverFilter === 'UNASSIGNED') {
@@ -214,7 +259,13 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
 
       return true;
     });
-  }, [orders, dateFilter, driverFilter, statusFilter, searchQuery]);
+  }, [orders, dateFilter, customFromDate, customToDate, driverFilter, statusFilter, searchQuery]);
+
+  const totalTablePages = Math.max(1, Math.ceil(filteredOrders.length / ADMIN_PAGE_SIZE));
+  const pagedOrders = useMemo(
+    () => filteredOrders.slice((tablePage - 1) * ADMIN_PAGE_SIZE, tablePage * ADMIN_PAGE_SIZE),
+    [filteredOrders, tablePage]
+  );
 
   // --- CHỈ SỐ KPI ---
   const totalRevenue = useMemo(() => {
@@ -794,10 +845,11 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
               <div className="flex flex-wrap items-center gap-1.5">
                 {(
                   [
-                    ['TODAY', 'Hôm nay & Đơn tồn'],
+                    ['TODAY', 'Hôm nay'],
                     ['YESTERDAY', 'Hôm qua'],
                     ['WEEK', '7 ngày'],
-                    ['ALL', 'Tất cả']
+                    ['CUSTOM', 'Chọn ngày'],
+                    ['ALL', 'Tất cả lịch sử']
                   ] as [DateFilterMode, string][]
                 ).map(([mode, label]) => (
                   <button
@@ -820,6 +872,25 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                   Xuất Excel
                 </button>
               </div>
+
+              {dateFilter === 'CUSTOM' && (
+                <div className="flex flex-wrap items-center gap-2 bg-blue-50/60 border border-blue-100 px-3 py-2 rounded-lg text-xs">
+                  <span className="font-semibold text-slate-600">Từ ngày:</span>
+                  <input
+                    type="date"
+                    value={customFromDate}
+                    onChange={(e) => setCustomFromDate(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-md border border-slate-200 bg-white font-medium text-slate-800 outline-none focus:border-blue-600"
+                  />
+                  <span className="font-semibold text-slate-600">Đến ngày:</span>
+                  <input
+                    type="date"
+                    value={customToDate}
+                    onChange={(e) => setCustomToDate(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-md border border-slate-200 bg-white font-medium text-slate-800 outline-none focus:border-blue-600"
+                  />
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <input
@@ -914,11 +985,9 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {filteredOrders.map((order) => {
+                    {pagedOrders.map((order) => {
                       const actualCOD = getOrderActualCOD(order);
-                      const isOldBacklog = !isTodayDate(order.createdAt, order.id) &&
-                        order.status !== OrderStatus.DELIVERED &&
-                        order.status !== OrderStatus.CANCELED;
+                      const shortDate = formatOrderShortDate(order);
 
                       return (
                         <tr
@@ -927,11 +996,9 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                           className="hover:bg-blue-50/50 cursor-pointer transition-colors"
                         >
                           <td className="px-4 py-3 font-semibold text-blue-600 whitespace-nowrap text-xs sm:text-sm">
-                            <div>{order.routeId || '---'}</div>
-                            {isOldBacklog && (
-                              <span className="inline-block mt-1 text-[11px] bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5 rounded-md font-medium mr-1">
-                                Tồn ngày cũ
-                              </span>
+                            <div>{order.routeId || order.id}</div>
+                            {shortDate && (
+                              <div className="text-[11px] font-normal text-slate-400 tabular-nums mt-0.5">{shortDate}</div>
                             )}
                             {order.cancelReason && order.status === OrderStatus.ASSIGNED && (
                               <span className="inline-flex items-center gap-1 mt-1 text-[11px] bg-orange-50 text-orange-700 border border-orange-200 px-2 py-0.5 rounded-md font-medium">
@@ -998,6 +1065,29 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                   </tbody>
                 </table>
               </div>
+              {totalTablePages > 1 && (
+                <div className="px-4 py-3 border-t border-slate-200/80 bg-slate-50/60 flex items-center justify-between text-xs tabular-nums">
+                  <span className="text-slate-500 font-medium">
+                    Trang {tablePage} / {totalTablePages} (Tổng {filteredOrders.length.toLocaleString()} đơn)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      disabled={tablePage <= 1}
+                      onClick={() => setTablePage((p) => Math.max(1, p - 1))}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white font-semibold text-slate-700 disabled:opacity-40 hover:bg-slate-100"
+                    >
+                      Trước
+                    </button>
+                    <button
+                      disabled={tablePage >= totalTablePages}
+                      onClick={() => setTablePage((p) => Math.min(totalTablePages, p + 1))}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white font-semibold text-slate-700 disabled:opacity-40 hover:bg-slate-100"
+                    >
+                      Sau
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}

@@ -216,25 +216,45 @@ export const getOrderBusinessDate = (order: Order): Date | null => {
   return parseFlexibleDate(order.createdAt, order.id);
 };
 
-export type OrderDateFilter = 'TODAY' | 'YESTERDAY' | 'WEEK' | 'ALL';
+export type OrderDateFilter = 'TODAY' | 'YESTERDAY' | 'WEEK' | 'CUSTOM' | 'ALL';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export const getStartOfDay = (d: Date = new Date()): number =>
   new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 
+const parseInputDateStart = (ymd?: string): number | null => {
+  if (!ymd) return null;
+  const parts = ymd.split('-').map((n) => parseInt(n, 10));
+  if (parts.length !== 3 || parts.some(isNaN)) return null;
+  return new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0).getTime();
+};
+
 /**
- * Bộ lọc ngày dùng chung cho Quản lý & Kế toán:
- * - TODAY: đơn phát sinh hôm nay + mọi đơn tồn chưa hoàn tất
- * - YESTERDAY: đơn phát sinh hôm qua
+ * Bộ lọc ngày dùng chung cho Quản lý & Kế toán (mỗi ngày tự động reset từ 00:00):
+ * - TODAY: chỉ các đơn phát sinh / hoàn tất trong ngày hôm nay
+ * - YESTERDAY: đơn phát sinh / hoàn tất hôm qua
  * - WEEK: 7 ngày gần nhất (hôm nay + 6 ngày trước)
+ * - CUSTOM: tra cứu khoảng từ ngày -> đến ngày bất kỳ trong lịch sử
+ * - ALL: toàn bộ lịch sử
  */
-export const matchesOrderDateFilter = (order: Order, filter: OrderDateFilter, now: Date = new Date()): boolean => {
+export const matchesOrderDateFilter = (
+  order: Order,
+  filter: OrderDateFilter,
+  now: Date = new Date(),
+  customRange?: { from?: string; to?: string }
+): boolean => {
   if (filter === 'ALL') return true;
-  if (filter === 'TODAY' && isOrderUnfinished(order)) return true;
   const d = getOrderBusinessDate(order);
-  if (!d) return filter === 'TODAY';
+  if (!d) return false;
   const t = d.getTime();
+  if (filter === 'CUSTOM') {
+    const fromStart = parseInputDateStart(customRange?.from);
+    const toStart = parseInputDateStart(customRange?.to);
+    if (fromStart !== null && t < fromStart) return false;
+    if (toStart !== null && t >= toStart + DAY_MS) return false;
+    return true;
+  }
   const startToday = getStartOfDay(now);
   if (filter === 'TODAY') return t >= startToday && t < startToday + DAY_MS;
   if (filter === 'YESTERDAY') return t >= startToday - DAY_MS && t < startToday;
@@ -242,14 +262,21 @@ export const matchesOrderDateFilter = (order: Order, filter: OrderDateFilter, no
   return true;
 };
 
+/** Định dạng ngắn ngày giờ đơn hàng (VD: "05/12/2026 14:30") để dễ tra cứu lịch sử */
+export const formatOrderShortDate = (order: Order): string => {
+  const d = getOrderBusinessDate(order);
+  if (!d) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
 /**
- * Kiểm tra đơn hàng thuộc về hôm nay HOẶC là đơn tồn chưa hoàn thành từ ngày trước
+ * Kiểm tra đơn hàng thuộc về ngày hôm nay (mỗi ngày mới 00:00 tự động reset danh sách)
  */
 export const isOrderActiveOrToday = (order: Order): boolean => {
-  if (isOrderUnfinished(order)) return true;
   const dateObj = getOrderBusinessDate(order);
-  if (!dateObj) return true;
-  return isTodayDate(dateObj);
+  if (!dateObj) return false;
+  return isTodayDate(dateObj, order.id);
 };
 
 /**

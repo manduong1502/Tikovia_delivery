@@ -34,6 +34,7 @@ const App: React.FC = () => {
   const [currentPage, setCurrentPage] = useState(1);
   const [driverSubTab, setDriverSubTab] = useState<'MY_TASKS' | 'AVAILABLE'>('MY_TASKS');
   const [driverSearch, setDriverSearch] = useState('');
+  const [dayKey, setDayKey] = useState(() => new Date().toDateString());
   const ORDERS_PER_PAGE = 20;
 
   // Ref for Wake Lock instance
@@ -150,9 +151,24 @@ const App: React.FC = () => {
     }
   }, [user, view, refreshData]);
 
+  useEffect(() => {
+    const dayTimer = setInterval(() => {
+      const nextDay = new Date().toDateString();
+      setDayKey(prev => {
+        if (prev !== nextDay) {
+          refreshData(true);
+          return nextDay;
+        }
+        return prev;
+      });
+    }, 30000);
+    return () => clearInterval(dayTimer);
+  }, [refreshData]);
+
   const filteredOrders = useMemo(() => {
+    void dayKey;
     return orders.filter(o => !locallyDeletedIds.has(o.id));
-  }, [orders, locallyDeletedIds]);
+  }, [orders, locallyDeletedIds, dayKey]);
 
   const handleLoginSuccess = (loggedInUser: User) => {
     setUser(loggedInUser);
@@ -249,23 +265,19 @@ const App: React.FC = () => {
     );
   }
 
-  // Lọc danh sách đơn của tài xế (bao gồm đơn hôm nay + đơn tồn ngày cũ chưa hoàn tất + đơn đã giao nhưng chưa nộp tiền ca)
+  // Danh sách đơn trong ngày hôm nay của tài xế (mỗi ngày mới 00:00 tự động reset)
   const myOrders = [...filteredOrders]
-    .filter(
-      o =>
-        o.driverId === user.id &&
-        (isOrderActiveOrToday(o) || (o.status === OrderStatus.DELIVERED && !o.isSettled))
-    )
+    .filter(o => o.driverId === user.id && isOrderActiveOrToday(o))
     .reverse();
 
-  // Đơn mới chưa có tài xế nhận (hoặc mới tạo chưa gán)
+  // Đơn mới chưa có tài xế nhận được tạo trong ngày hôm nay (không giữ đơn cũ qua ngày)
   const availableOrders = [...filteredOrders]
     .filter(
       o =>
         (!o.driverId || o.driverId === '' || o.driverId === 'unknown' || o.driverId === 'Chưa gán') &&
         o.status !== OrderStatus.DELIVERED &&
         o.status !== OrderStatus.CANCELED &&
-        isOrderActiveOrToday(o)
+        isTodayDate(o.createdAt, o.id)
     )
     .reverse();
 
