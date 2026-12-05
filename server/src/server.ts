@@ -91,7 +91,7 @@ const ensureDatabaseMigrations = async () => {
           OR pod_timestamp < EXTRACT(EPOCH FROM (date_trunc('day', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh') AT TIME ZONE 'Asia/Ho_Chi_Minh')) * 1000
         );
 
-      -- 2) Xóa tọa độ giả mặc định TP.HCM (10.762622, 106.660172) do script KiotViet gán cứng
+      -- 2) Xóa tọa độ giả mặc định TP.HCM (10.762622, 106.660172) khi hóa đơn chưa ghim tọa độ thật
       UPDATE orders
       SET lat = NULL, lng = NULL
       WHERE lat IS NOT NULL
@@ -105,6 +105,13 @@ const ensureDatabaseMigrations = async () => {
         AND lng IS NOT NULL
         AND ABS(lat - 10.762622) < 0.005
         AND ABS(lng - 106.660172) < 0.005;
+
+      -- 3) Chuẩn hóa SĐT: tách đúng 10 số khi kèm chữ (VD: "0348697836 số kế toán 118"), khôi phục số 0 đầu cho SĐT 9 số
+      UPDATE orders
+      SET customer_phone = SUBSTRING(customer_phone FROM '(0[35789][0-9]{8})')
+      WHERE customer_phone IS NOT NULL
+        AND customer_phone ~ '[^0-9+]'
+        AND customer_phone ~ '0[35789][0-9]{8}';
 
       -- 3) Khôi phục số 0 đầu cho SĐT 9 số bị mất (VD: 975977617 -> 0975977617), xóa dấu chấm thừa và tách SĐT ghi trong tên KH
       UPDATE orders
@@ -140,7 +147,7 @@ const startServer = async () => {
     const dbTest = await pool.query('SELECT NOW()');
     console.log('✅ Connected to PostgreSQL successfully at:', dbTest.rows[0].now);
     await ensureDatabaseMigrations();
-    // Khởi chạy đồng bộ tự động hóa đơn KiotViet & dữ liệu lịch sử từ Google Sheets về PostgreSQL
+    // Khởi chạy đồng bộ tự động hóa đơn mới & dữ liệu lịch sử từ Google Sheets về PostgreSQL
     startGoogleSheetPolling(20000);
   } catch (err) {
     console.warn('⚠️ Warning: PostgreSQL connection failed at startup. Will retry on queries.', err);

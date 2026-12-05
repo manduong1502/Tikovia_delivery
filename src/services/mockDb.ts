@@ -87,7 +87,7 @@ const callGoogleScript = async (action: string, data?: any) => {
 
 const syncingOrders = new Set<string>();
 
-/** Yêu cầu máy chủ kéo ngay các hóa đơn KiotViet mới nhất từ Google Sheets về PostgreSQL */
+/** Yêu cầu máy chủ đồng bộ ngay các hóa đơn mới nhất về PostgreSQL */
 export const triggerSheetSync = async (full = false): Promise<void> => {
   if (!isServerMode()) return;
   try {
@@ -550,62 +550,4 @@ export const searchCustomers = async (query: string): Promise<Customer[]> => {
     const phone = String(c.phone || '');
     return name.includes(lowerQuery) || phone.includes(lowerQuery);
   });
-};
-
-// ==========================================================
-// ĐỒNG BỘ DỮ LIỆU TỪ KIOTVIET POS
-// ==========================================================
-
-export const syncCustomersFromKiotViet = async (kiotCustomers: any[]): Promise<number> => {
-  let count = 0;
-  for (const kc of kiotCustomers) {
-    if (!kc.name) continue;
-    const addressParts = [kc.address, kc.wardName, kc.locationName].filter(Boolean);
-    const fullAddress = addressParts.join(', ');
-    await addCustomer({
-      id: kc.code || `KV-KH-${kc.id || Date.now()}`,
-      name: kc.name,
-      phone: kc.contactNumber || '',
-      address: fullAddress
-    });
-    count++;
-  }
-  return count;
-};
-
-export const syncInvoicesFromKiotViet = async (
-  kiotInvoices: any[],
-  routeId = 'Tuyến KiotViet'
-): Promise<number> => {
-  let count = 0;
-  for (const inv of kiotInvoices) {
-    const orderId = inv.code ? `KV-${inv.code}` : `KV-${inv.id}`;
-    if (localOrders.some((o) => o.id === orderId)) continue;
-
-    const delivery = inv.invoiceDelivery || inv.deliveryDetail || {};
-    const customerName = delivery.receiver || inv.customerName || 'Khách lẻ KiotViet';
-    const customerPhone = delivery.contactNumber || inv.contactNumber || '';
-    const addressParts = [delivery.address, delivery.wardName, delivery.locationName].filter(Boolean);
-    const address = addressParts.join(', ') || 'Chưa rõ địa chỉ';
-
-    const details = Array.isArray(inv.invoiceDetails) ? inv.invoiceDetails : [];
-    const itemsString =
-      details.map((d: any) => `${d.productName || d.productCode} (x${d.quantity || 1})`).join(', ') ||
-      'Hóa đơn KiotViet';
-
-    const orderValue = Number(inv.totalPayment ?? inv.total ?? 0);
-
-    await createOrder({
-      id: orderId,
-      customerName,
-      customerPhone,
-      address,
-      orderValue,
-      itemsString,
-      note: inv.description || `Đồng bộ từ KiotViet (${inv.code || inv.id})`,
-      routeId
-    });
-    count++;
-  }
-  return count;
 };

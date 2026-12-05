@@ -38,7 +38,7 @@ export const syncToGoogleSheetAsync = (action: string, payload: any) => {
 };
 
 // ==========================================================
-// ĐỒNG BỘ CHIỀU VỀ: GOOGLE SHEETS (KIOTVIET WEBHOOK + DỮ LIỆU CŨ) -> POSTGRESQL
+// ĐỒNG BỘ CHIỀU VỀ: GOOGLE SHEETS (BIZPOS / POS WEBHOOK + DỮ LIỆU CŨ) -> POSTGRESQL
 // ==========================================================
 
 const VALID_STATUSES = new Set(['ASSIGNED', 'DELIVERING', 'ARRIVED', 'DELIVERED', 'CANCELED']);
@@ -90,12 +90,16 @@ export function parseSheetDateToISO(input: any): string {
 
 const cleanStr = (val: any, maxLen: number): string => String(val ?? '').trim().slice(0, maxLen);
 
-/** Chuẩn hóa SĐT KiotViet / Google Sheets (thêm lại số 0 đầu bị mất, bỏ dấu chấm thừa, tự tách SĐT ghi trong tên KH) */
+/** Chuẩn hóa SĐT POS / Google Sheets (tách SĐT khi kèm ghi chú chữ, thêm số 0 đầu bị mất, tự tách SĐT ghi trong tên KH) */
 function normalizeSheetPhone(rawPhone: any, fallbackText?: any): string {
-  const digits = String(rawPhone ?? '').replace(/[^\d+]/g, '');
+  const rawStr = String(rawPhone ?? '');
+  const embedded = rawStr.match(/\b(0[35789]\d{8})\b/);
+  if (embedded) return embedded[1];
+
+  const digits = rawStr.replace(/[^\d+]/g, '');
   if (/^0\d{9,10}$/.test(digits)) return digits;
   if (/^[35789]\d{8}$/.test(digits)) return `0${digits}`;
-  if (digits.length >= 9) return digits.slice(0, 50);
+  if (digits.length >= 9 && digits.length <= 12) return digits;
   if (fallbackText) {
     const m = String(fallbackText).match(/\b(0[35789]\d{8})\b/);
     if (m) return m[1];
@@ -103,7 +107,7 @@ function normalizeSheetPhone(rawPhone: any, fallbackText?: any): string {
   return '';
 }
 
-/** Loại bỏ tọa độ mặc định TP.HCM (10.762622, 106.660172) do script KiotViet gán cứng khi không có tọa độ */
+/** Loại bỏ tọa độ mặc định TP.HCM (10.762622, 106.660172) khi đơn chưa có tọa độ thật */
 function sanitizeSheetCoords(loc: any): { lat: number | null; lng: number | null } {
   const lat = loc?.lat !== undefined && loc?.lat !== null && loc?.lat !== '' ? Number(loc.lat) : null;
   const lng = loc?.lng !== undefined && loc?.lng !== null && loc?.lng !== '' ? Number(loc.lng) : null;
@@ -140,7 +144,7 @@ async function fetchSheetAction(action: string, timeoutMs = 25000): Promise<any[
 }
 
 /**
- * Đồng bộ đơn hàng mới (VD: hóa đơn KiotViet DH-HD... vừa đổ vào Google Sheet) và dữ liệu lịch sử về PostgreSQL.
+ * Đồng bộ đơn hàng mới vừa đổ vào Google Sheet và dữ liệu lịch sử về PostgreSQL.
  * Sử dụng ON CONFLICT (id) DO NOTHING để KHÔNG BAO GIỜ ghi đè trạng thái đơn hàng đã được xử lý trên PostgreSQL.
  */
 export async function syncFromGoogleSheetToPostgres(mode: 'FULL' | 'RECENT' = 'RECENT'): Promise<{
@@ -283,10 +287,10 @@ export async function syncFromGoogleSheetToPostgres(mode: 'FULL' | 'RECENT' = 'R
       }
     }
 
-    // 3. Đồng bộ Đơn hàng (KiotViet mới đổ về ở cuối Sheet + đơn lịch sử khi chạy FULL)
+    // 3. Đồng bộ Đơn hàng (hóa đơn POS mới đổ về ở cuối Sheet + đơn lịch sử khi chạy FULL)
     const sheetOrders = await fetchSheetAction('getOrders', 35000);
     if (sheetOrders.length > 0) {
-      // Ở chế độ RECENT (chạy định kỳ mỗi 20s): chỉ quét 300 dòng cuối (nơi KiotViet ghi hóa đơn mới) để siêu nhẹ
+      // Ở chế độ RECENT (chạy định kỳ mỗi 20s): chỉ quét 300 dòng cuối (nơi ghi hóa đơn mới) để siêu nhẹ
       const sliceToProcess = mode === 'FULL' ? sheetOrders : sheetOrders.slice(-300);
 
       // Lọc trùng theo id (giữ bản ghi xuất hiện sau cùng trên Sheet)
@@ -402,8 +406,8 @@ export async function syncFromGoogleSheetToPostgres(mode: 'FULL' | 'RECENT' = 'R
 
 /**
  * Khởi chạy đồng bộ tự động 2 chiều:
- * - Lần đầu khi bật server: nạp toàn bộ dữ liệu lịch sử & KiotViet từ Google Sheets về PostgreSQL.
- * - Mỗi 20 giây: quét nhanh các hóa đơn KiotViet mới vừa đổ vào cuối Google Sheet.
+ * - Lần đầu khi bật server: nạp toàn bộ dữ liệu lịch sử & hóa đơn POS từ Google Sheets về PostgreSQL.
+ * - Mỗi 20 giây: quét nhanh các hóa đơn mới vừa đổ vào cuối Google Sheet.
  */
 export function startGoogleSheetPolling(intervalMs = 20000) {
   if (!GOOGLE_SCRIPT_URL || process.env.DISABLE_GOOGLE_SYNC === 'true') return;

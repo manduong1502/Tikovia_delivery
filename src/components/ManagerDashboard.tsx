@@ -32,7 +32,6 @@ import { subscribeToDrivers } from '../services/trackingService';
 import { searchAddressSuggestions } from '../services/geoService';
 import MapPicker from './MapPicker';
 import CreateOrderForm from './CreateOrderForm';
-import KiotVietSyncModal from './KiotVietSyncModal';
 
 interface ManagerDashboardProps {
   orders: Order[];
@@ -104,7 +103,6 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
 
   // Modals
   const [showCreateOrder, setShowCreateOrder] = useState(false);
-  const [showKiotVietModal, setShowKiotVietModal] = useState(false);
 
   // Filters on Overview
   const [dateFilter, setDateFilter] = useState<DateFilterMode>('TODAY');
@@ -759,13 +757,6 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
 
   return (
     <div className="flex flex-col h-full bg-slate-50 relative">
-      {showKiotVietModal && (
-        <KiotVietSyncModal
-          onClose={() => setShowKiotVietModal(false)}
-          onSyncComplete={() => fetchLatestData()}
-        />
-      )}
-
       {/* Header */}
       <div className="bg-white safe-top-header px-4 pb-3.5 sticky top-0 z-10 border-b border-slate-200/80 flex-none">
         <div className="max-w-6xl mx-auto w-full flex flex-wrap items-center justify-between gap-2">
@@ -781,13 +772,6 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
               className="bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs px-3.5 py-2 rounded-full shadow-sm transition-colors active:scale-95"
             >
               + Tạo đơn
-            </button>
-            <button
-              onClick={() => setShowKiotVietModal(true)}
-              className="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-semibold text-xs px-3 py-2 rounded-full transition-colors"
-              title="Đồng bộ KiotViet"
-            >
-              KiotViet
             </button>
             <button
               onClick={onBack}

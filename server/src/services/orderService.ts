@@ -308,7 +308,7 @@ export const orderService = {
       values.push(podData.podTimestamp);
     }
     if (podData?.podLat && podData?.podLng) {
-      // Nếu đơn KiotViet chưa có tọa độ thật, lưu luôn tọa độ thực tế nơi tài xế chụp ảnh giao hàng
+      // Nếu đơn chưa có tọa độ thật, lưu luôn tọa độ thực tế nơi tài xế chụp ảnh giao hàng
       fields.push(`lat = COALESCE(lat, $${idx++})`);
       values.push(Number(podData.podLat));
       fields.push(`lng = COALESCE(lng, $${idx++})`);

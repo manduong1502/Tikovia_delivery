@@ -186,8 +186,7 @@ export const isOrderUnfinished = (order: Order): boolean => {
       order.driverId !== '' &&
       order.driverId !== 'unknown' &&
       order.driverId !== 'Chưa gán';
-    // Đơn đã gán cho tài xế hoặc đơn hẹn giao lại thì giữ sang ngày sau cho tới khi giao xong;
-    // Hóa đơn KiotViet chưa ai nhận của những ngày cũ không tràn sang danh sách Hôm nay.
+    // Đơn đã gán cho tài xế hoặc đơn hẹn giao lại
     return hasDriver || Boolean(order.cancelReason);
   }
   return false;
@@ -297,7 +296,7 @@ export const getOrderActualCOD = (order: Order): number | null => {
 };
 
 /**
- * Kiểm tra tọa độ mặc định/giả (VD: 10.762622, 106.660172 ở TP.HCM do script KiotViet gán sẵn khi "Tại cửa hàng",
+ * Kiểm tra tọa độ mặc định/giả (VD: 10.762622, 106.660172 ở TP.HCM gán sẵn khi "Tại cửa hàng",
  * hoặc tọa độ tâm Đà Nẵng mặc định khi chưa ghim vị trí thật).
  */
 export const isPlaceholderCoord = (lat?: number | null, lng?: number | null): boolean => {
@@ -308,16 +307,21 @@ export const isPlaceholderCoord = (lat?: number | null, lng?: number | null): bo
 };
 
 /**
- * Chuẩn hóa SĐT Việt Nam từ dữ liệu KiotViet / Google Sheets:
+ * Chuẩn hóa SĐT Việt Nam từ dữ liệu POS / Google Sheets:
+ * - Tách đúng SĐT 10 số khi ô SĐT có kèm ghi chú chữ & số nhà (VD: "0348697836 số kế toán 118 tbd" -> "0348697836")
  * - Bỏ ký tự thừa cuối chuỗi (VD: "0905481238." -> "0905481238")
  * - Khôi phục số 0 đầu bị Google Sheets làm mất (VD: "975977617" -> "0975977617")
- * - Nếu ô SĐT trống mà thu ngân ghi SĐT ngay trong Tên KH / Địa chỉ (VD: "121 Ngô Gia Tự 0834590979") -> tự tách SĐT ra để tài xế bấm gọi ngay
+ * - Nếu ô SĐT trống mà thu ngân ghi SĐT ngay trong Tên KH / Địa chỉ -> tự tách SĐT ra để tài xế bấm gọi ngay
  */
 export const normalizeVNPhone = (rawPhone?: any, fallbackText?: string): string => {
-  const cleaned = String(rawPhone ?? '').replace(/[^\d+]/g, '');
+  const rawStr = String(rawPhone ?? '');
+  const embedded = rawStr.match(/\b(0[35789]\d{8})\b/);
+  if (embedded) return embedded[1];
+
+  const cleaned = rawStr.replace(/[^\d+]/g, '');
   if (/^0\d{9,10}$/.test(cleaned)) return cleaned;
   if (/^[35789]\d{8}$/.test(cleaned)) return `0${cleaned}`;
-  if (cleaned.length >= 9) return cleaned;
+  if (cleaned.length >= 9 && cleaned.length <= 12) return cleaned;
 
   if (fallbackText) {
     const match = String(fallbackText).match(/\b(0[35789]\d{8})\b/);
@@ -327,7 +331,7 @@ export const normalizeVNPhone = (rawPhone?: any, fallbackText?: string): string 
 };
 
 /**
- * Tạo chuỗi tìm kiếm địa chỉ thông minh trên Google Maps cho các hóa đơn KiotViet có địa chỉ "Tại cửa hàng"
+ * Tạo chuỗi tìm kiếm địa chỉ thông minh trên Google Maps cho các hóa đơn có địa chỉ "Tại cửa hàng"
  * (thu ngân thường ghi địa chỉ thật trong ô Tên khách hàng, VD: "192 Nguyễn Phước Lan Bún Bò Sơn Thủy")
  */
 export const getSmartMapSearchQuery = (order: Pick<Order, 'customerName' | 'address'>): string => {

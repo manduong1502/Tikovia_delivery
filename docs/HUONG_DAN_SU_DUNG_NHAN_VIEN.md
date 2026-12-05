@@ -163,12 +163,13 @@ Cuối ngày, mở thẻ **`Tổng kết`** kiểm tra bảng **`Cân đối dò
 ## PHẦN 4: HƯỚNG DẪN DÀNH CHO QUẢN LÝ / ĐIỀU PHỐI
 
 - **Thẻ `Điều phối`:**
+  - Mặc định hiển thị danh sách đơn **`Hôm nay`** (mỗi ngày mới lúc `00:00` hệ thống tự động reset sang ngày mới). Muốn tra cứu lại đơn cũ, bấm **`Hôm qua`**, **`7 ngày`**, **`Chọn ngày`** *(chọn `Từ ngày` → `Đến ngày`)* hoặc **`Tất cả lịch sử`**.
   - Bấm **`+ Tạo đơn`** để lên đơn lẻ hoặc tạo cả tuyến nhiều đơn; có thể gán thẳng tài xế hoặc để `-- Chưa gán --` cho nằm trên kho đơn mới.
   - Bấm vào bất kỳ đơn nào để **đổi nhanh tài xế phụ trách**, bấm **`Sửa đơn`** để chỉnh lại thông tin/tiền hàng/hình thức thanh toán, hoặc xóa đơn tạo nhầm.
   - Bấm **`Xuất Excel`** để tải báo cáo điều phối theo bộ lọc đang chọn.
 - **Thẻ `Bản đồ Live`:** Xem trực tiếp vị trí các tài xế đang đi giao ngoài đường và trạng thái từng điểm giao hàng trên bản đồ.
 - **Thẻ `Nhân sự`:** Tạo tài khoản mới cho Tài xế / Kế toán / Quản lý, bấm **`Đổi MK`** khi nhân viên quên mật khẩu, hoặc bấm **`Khóa`** khi nhân sự nghỉ việc (điện thoại nhân sự đó sẽ tự đăng xuất ngay lập tức).
-- **Thẻ `Khách hàng` & Nút `KiotViet`:** Lưu sẵn danh bạ khách hàng kèm vị trí ghim trên bản đồ để lần sau lên đơn tự điền nhanh; hoặc đồng bộ danh sách khách hàng và hóa đơn mới từ KiotViet POS.
+- **Thẻ `Khách hàng`:** Lưu sẵn danh bạ khách hàng thân thiết kèm vị trí ghim trên bản đồ để lần sau lên đơn tự điền nhanh tên, SĐT và địa chỉ.
 
 ---
 
