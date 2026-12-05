@@ -12,9 +12,9 @@ export default defineConfig({
       registerType: "autoUpdate",
       includeAssets: ["icons/*.png"],
       manifest: {
-        name: "Smart Logistics Pro",
-        short_name: "SmartLogistics",
-        description: "Ứng dụng quản lý giao hàng thông minh",
+        name: "Giao Hàng Tikovia",
+        short_name: "Tikovia",
+        description: "Hệ thống Điều phối Giao hàng & Sổ quỹ Tikovia",
         theme_color: "#2563eb",
         background_color: "#ffffff",
         display: "standalone",
@@ -36,17 +36,12 @@ export default defineConfig({
         ],
       },
       workbox: {
+        skipWaiting: true,
+        clientsClaim: true,
+        cleanupOutdatedCaches: true,
         globPatterns: ["**/*.{js,css,html,ico,png,svg,woff2}"],
         navigateFallbackDenylist: [/^\/api\//],
         runtimeCaching: [
-          {
-            urlPattern: /^https:\/\/script\.google\.com\/.*/i,
-            handler: "NetworkFirst",
-            options: {
-              cacheName: "google-api-cache",
-              expiration: { maxEntries: 50, maxAgeSeconds: 60 * 5 },
-            },
-          },
           {
             urlPattern: /^https:\/\/(router\.project-osrm\.org|nominatim\.openstreetmap\.org)\/.*/i,
             handler: "CacheFirst",

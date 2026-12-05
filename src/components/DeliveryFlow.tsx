@@ -158,7 +158,13 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
         });
       }
 
-      if (!order.location || !order.location.lat || !order.location.lng) {
+      if (
+        !order.location ||
+        !order.location.lat ||
+        !order.location.lng ||
+        isPlaceholderCoord(order.location.lat, order.location.lng)
+      ) {
+        setDistanceToTarget(null);
         return;
       }
 
@@ -755,21 +761,67 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
         </div>
 
         {/* Map Visualization */}
-        {(order.status === OrderStatus.DELIVERING || order.status === OrderStatus.ASSIGNED) && (
-          <div className="space-y-2">
-            <h3 className="text-gray-500 text-xs uppercase font-bold">Bản đồ di chuyển</h3>
+        {(order.status === OrderStatus.DELIVERING || order.status === OrderStatus.ASSIGNED) && (() => {
+          const hasRealTargetCoords = Boolean(
+            order.location && !isPlaceholderCoord(order.location.lat, order.location.lng)
+          );
+          return (
+            <div className="space-y-2">
+              <h3 className="text-gray-500 text-xs uppercase font-bold">Bản đồ di chuyển</h3>
 
-            {currentLocation ? (
-              <MapTracker
-                currentLocation={currentLocation}
-                targetLocation={order.location}
-                checkInRadius={CHECKIN_RADIUS_METERS}
-                onDistanceChange={(meters) => setRoadDistance(meters)}
-              />
-            ) : order.status === OrderStatus.ASSIGNED ? (
-              <div className="h-44 bg-gray-50 rounded-xl flex items-center justify-center border border-gray-200 shadow-inner">
-                <div className="flex flex-col items-center gap-2 text-gray-500 px-4 text-center">
-                  <svg className="w-8 h-8 opacity-50" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              {!hasRealTargetCoords ? (
+                <div className="bg-slate-50 rounded-xl p-4 border border-slate-200 text-center space-y-1">
+                  <p className="text-xs font-semibold text-slate-700">
+                    Đơn chưa ghim sẵn tọa độ trên bản đồ
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    Bấm nút <b>Chỉ đường Google Maps</b> bên dưới để tự tìm đúng địa chỉ tại Đà Nẵng.
+                  </p>
+                </div>
+              ) : currentLocation ? (
+                <MapTracker
+                  currentLocation={currentLocation}
+                  targetLocation={order.location}
+                  checkInRadius={CHECKIN_RADIUS_METERS}
+                  onDistanceChange={(meters) => setRoadDistance(meters)}
+                />
+              ) : order.status === OrderStatus.ASSIGNED ? (
+                <div className="h-44 bg-gray-50 rounded-xl flex items-center justify-center border border-gray-200 shadow-inner">
+                  <div className="flex flex-col items-center gap-2 text-gray-500 px-4 text-center">
+                    <svg className="w-8 h-8 opacity-50" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth={2}
+                        d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"
+                      />
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth={2}
+                        d="M15 11a3 3 0 11-6 0 3 3 0 016 0z"
+                      />
+                    </svg>
+                    <span className="text-xs font-medium">
+                      Bản đồ GPS sẽ kích hoạt khi bạn nhấn "Bắt đầu giao"
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="h-44 bg-gray-50 rounded-xl flex items-center justify-center border border-gray-200 shadow-inner">
+                  <div className="flex flex-col items-center gap-3 text-blue-500">
+                    <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
+                    <span className="text-sm font-medium animate-pulse">Đang định vị GPS...</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2 mt-2">
+                <button
+                  onClick={openGoogleMaps}
+                  className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 shadow active:scale-95 transition-all"
+                >
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path
                       strokeLinecap="round"
                       strokeLinejoin="round"
@@ -783,61 +835,31 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
                       d="M15 11a3 3 0 11-6 0 3 3 0 016 0z"
                     />
                   </svg>
-                  <span className="text-xs font-medium">
-                    Bản đồ GPS sẽ kích hoạt khi bạn nhấn "Bắt đầu giao"
+                  Chỉ đường Google Maps
+                </button>
+                <button
+                  onClick={handleShareLocation}
+                  className="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-4 py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 shadow-sm active:scale-95 transition-all border border-indigo-200"
+                >
+                  Gửi vị trí hiện tại
+                </button>
+              </div>
+
+              {hasRealTargetCoords && (
+                <div className="flex items-center justify-between bg-blue-50 px-3 py-2 rounded-lg border border-blue-100 mt-2">
+                  <span className="text-blue-800 font-medium text-xs uppercase">Khoảng cách dự kiến</span>
+                  <span className="text-blue-900 font-bold text-sm tabular-nums">
+                    {roadDistance !== null
+                      ? `${(roadDistance / 1000).toFixed(1)} km`
+                      : distanceToTarget
+                      ? `${(distanceToTarget / 1000).toFixed(1)} km`
+                      : '...'}
                   </span>
                 </div>
-              </div>
-            ) : (
-              <div className="h-44 bg-gray-50 rounded-xl flex items-center justify-center border border-gray-200 shadow-inner">
-                <div className="flex flex-col items-center gap-3 text-blue-500">
-                  <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
-                  <span className="text-sm font-medium animate-pulse">Đang định vị GPS...</span>
-                </div>
-              </div>
-            )}
-
-            <div className="grid grid-cols-2 gap-2 mt-2">
-              <button
-                onClick={openGoogleMaps}
-                className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 shadow active:scale-95 transition-all"
-              >
-                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={2}
-                    d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"
-                  />
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={2}
-                    d="M15 11a3 3 0 11-6 0 3 3 0 016 0z"
-                  />
-                </svg>
-                Chỉ đường Google Maps
-              </button>
-              <button
-                onClick={handleShareLocation}
-                className="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-4 py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 shadow-sm active:scale-95 transition-all border border-indigo-200"
-              >
-                Gửi vị trí hiện tại
-              </button>
+              )}
             </div>
-
-            <div className="flex items-center justify-between bg-blue-50 px-3 py-2 rounded-lg border border-blue-100 mt-2">
-              <span className="text-blue-800 font-medium text-xs uppercase">Khoảng cách dự kiến</span>
-              <span className="text-blue-900 font-bold text-sm">
-                {roadDistance !== null
-                  ? `${(roadDistance / 1000).toFixed(1)} km`
-                  : distanceToTarget
-                  ? `${(distanceToTarget / 1000).toFixed(1)} km`
-                  : '...'}
-              </span>
-            </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Status Actions */}
         <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 space-y-4">

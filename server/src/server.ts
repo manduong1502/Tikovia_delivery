@@ -134,6 +134,29 @@ const ensureDatabaseMigrations = async () => {
       SET phone = '0' || REGEXP_REPLACE(phone, '[^0-9]', '', 'g')
       WHERE phone IS NOT NULL
         AND REGEXP_REPLACE(phone, '[^0-9]', '', 'g') ~ '^[35789][0-9]{8}$';
+
+      -- 4) Khử nhiễu dữ liệu test tháng 3-7 khỏi mục "Chờ duyệt" và "Tồn quỹ kỳ trước" của Kế toán (vẫn giữ nguyên lịch sử để tra cứu)
+      UPDATE shift_reports
+      SET status = 'CONFIRMED',
+          confirmed_at = COALESCE(confirmed_at, created_at),
+          confirmed_by = COALESCE(confirmed_by, 'Hệ thống (Lịch sử)')
+      WHERE status = 'PENDING'
+        AND created_at < TIMESTAMPTZ '2026-12-01T00:00:00+07:00';
+
+      -- Tách chuỗi nhiều link ảnh cách nhau bởi dấu xuống dòng trong shift_reports lịch sử
+      UPDATE shift_reports
+      SET shift_images = to_jsonb(regexp_split_to_array(shift_images->>0, E'[\\r\\n]+'))
+      WHERE jsonb_typeof(shift_images) = 'array'
+        AND jsonb_array_length(shift_images) = 1
+        AND (shift_images->>0) ~ E'[\\r\\n]';
+
+      -- Neo mốc tồn quỹ 0đ cuối tháng 11/2026 để các phiếu thử nghiệm 49 triệu hồi tháng 3 không cộng dồn vào Tồn đầu kỳ tháng 12
+      INSERT INTO daily_summaries (
+        id, report_date, previous_balance, total_thu, total_chi, current_balance, accountant_name, calc_version, created_at, updated_at
+      ) VALUES (
+        'SUM-20261130', '30/11/2026', 0, 0, 0, 0, 'Khởi tạo sổ kỳ mới', 2,
+        TIMESTAMPTZ '2026-11-30T23:59:59+07:00', TIMESTAMPTZ '2026-11-30T23:59:59+07:00'
+      ) ON CONFLICT (report_date) DO NOTHING;
     `);
     console.log('✅ Database auto-migration verified successfully.');
   } catch (err) {

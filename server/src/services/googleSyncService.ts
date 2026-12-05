@@ -226,13 +226,17 @@ export async function syncFromGoogleSheetToPostgres(mode: 'FULL' | 'RECENT' = 'R
       for (const s of sheetShifts) {
         if (!s || !s.id) continue;
         const sid = cleanStr(s.id, 100);
-        const isConf = s.status === 'Đã xác nhận' || s.status === 'CONFIRMED';
-        const imgs = Array.isArray(s.shiftImages)
-          ? s.shiftImages
-          : s.shiftImages
-          ? [String(s.shiftImages)]
-          : [];
         const createdIso = parseSheetDateToISO(s.createdAt || s.timestamp);
+        const isLegacyTest = new Date(createdIso).getTime() < new Date('2026-12-01T00:00:00+07:00').getTime();
+        const isConf = s.status === 'Đã xác nhận' || s.status === 'CONFIRMED' || isLegacyTest;
+        const imgs = Array.isArray(s.shiftImages)
+          ? s.shiftImages.map((x: any) => String(x).trim()).filter(Boolean)
+          : s.shiftImages
+          ? String(s.shiftImages)
+              .split(/[\r\n,]+/)
+              .map((x) => x.trim())
+              .filter(Boolean)
+          : [];
         const totalCod = Number(s.totalCOD) || 0;
         const resolved = resolveDriver(s.driverId, s.driverName);
         const r = await query(
