@@ -56,7 +56,7 @@ export const mapOrderToFrontend = (row: any) => {
     itemsSummary: row.items_summary || '',
     items: row.items_summary
       ? String(row.items_summary)
-          .split(',')
+          .split(/[|,]/)
           .map((s: string) => s.trim())
           .filter(Boolean)
       : [],
@@ -98,7 +98,7 @@ export const mapOrderToFrontend = (row: any) => {
 };
 
 export const orderService = {
-  async getAllOrders(limit = 1000) {
+  async getAllOrders(limit = 2000) {
     const res = await query(
       `
       SELECT * FROM orders 
@@ -111,12 +111,16 @@ export const orderService = {
   },
 
   async getOrdersByDriver(driverId: string) {
-    // Đơn của chính tài xế + đơn chưa có ai nhận (đang chờ trên kho). Không trả về đơn của tài xế khác.
+    // Đơn của chính tài xế + đơn mới chưa ai nhận trong 48h gần nhất (không tải hàng chục nghìn hóa đơn KiotViet tại quầy cũ)
     const res = await query(
       `
       SELECT * FROM orders 
       WHERE driver_id = $1
-         OR ((driver_id IS NULL OR driver_id = '') AND status NOT IN ('DELIVERED', 'CANCELED'))
+         OR (
+           (driver_id IS NULL OR driver_id = '')
+           AND status NOT IN ('DELIVERED', 'CANCELED')
+           AND created_at >= NOW() - INTERVAL '48 hours'
+         )
       ORDER BY created_at DESC 
       LIMIT 500
     `,

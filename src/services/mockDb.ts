@@ -86,6 +86,18 @@ const callGoogleScript = async (action: string, data?: any) => {
 
 const syncingOrders = new Set<string>();
 
+/** Yêu cầu máy chủ kéo ngay các hóa đơn KiotViet mới nhất từ Google Sheets về PostgreSQL */
+export const triggerSheetSync = async (full = false): Promise<void> => {
+  if (!isServerMode()) return;
+  try {
+    await fetch(`${APP_CONFIG.API_BASE_URL}/api/orders/sync-sheet`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ full })
+    });
+  } catch {}
+};
+
 export const getOrders = async (): Promise<Order[]> => {
   if (isServerMode()) {
     try {

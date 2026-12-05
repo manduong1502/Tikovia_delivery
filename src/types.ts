@@ -176,10 +176,22 @@ export const isTodayDate = (dateInput: any, fallbackOrderId?: string): boolean =
   );
 };
 
-export const isOrderUnfinished = (order: Order): boolean =>
-  order.status === OrderStatus.ASSIGNED ||
-  order.status === OrderStatus.DELIVERING ||
-  order.status === OrderStatus.ARRIVED;
+export const isOrderUnfinished = (order: Order): boolean => {
+  if (order.status === OrderStatus.DELIVERING || order.status === OrderStatus.ARRIVED) {
+    return true;
+  }
+  if (order.status === OrderStatus.ASSIGNED) {
+    const hasDriver =
+      Boolean(order.driverId) &&
+      order.driverId !== '' &&
+      order.driverId !== 'unknown' &&
+      order.driverId !== 'Chưa gán';
+    // Đơn đã gán cho tài xế hoặc đơn hẹn giao lại thì giữ sang ngày sau cho tới khi giao xong;
+    // Hóa đơn KiotViet chưa ai nhận của những ngày cũ không tràn sang danh sách Hôm nay.
+    return hasDriver || Boolean(order.cancelReason);
+  }
+  return false;
+};
 
 /**
  * Thời điểm giao thành công của đơn (ưu tiên giờ hoàn tất ghi trên đơn, sau đó giờ chụp ảnh POD)

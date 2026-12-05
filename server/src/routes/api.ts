@@ -7,6 +7,7 @@ import {
   expenseService,
   geoProxyService
 } from '../services/orderService';
+import { syncFromGoogleSheetToPostgres } from '../services/googleSyncService';
 import {
   loginRateLimiter,
   recordLoginFailure,
@@ -206,6 +207,17 @@ router.get('/customers/search', async (req, res) => {
 // ==========================================================
 // 4. ORDERS
 // ==========================================================
+router.post('/orders/sync-sheet', requireRoles(MANAGER, ACCOUNTANT), async (req, res) => {
+  try {
+    const mode = req.body?.full === true ? 'FULL' : 'RECENT';
+    const stats = await syncFromGoogleSheetToPostgres(mode);
+    res.json({ status: 'ok', ...stats });
+  } catch (error) {
+    console.error('Manual sheet sync error:', error);
+    res.status(500).json({ error: 'Failed to sync from Google Sheet' });
+  }
+});
+
 router.get('/orders', async (req, res) => {
   const me = currentUser(req);
   try {

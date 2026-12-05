@@ -17,6 +17,7 @@ import {
 import { createDriver, getAllUsers, updateUser, deleteUser, getCurrentUser } from '../services/authService';
 import {
   getOrders,
+  triggerSheetSync,
   getCustomers,
   addCustomer,
   deleteCustomer,
@@ -883,7 +884,11 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
               <div className="px-4 py-3 border-b border-slate-200/80 font-semibold text-slate-800 bg-slate-50/70 flex justify-between items-center">
                 <span className="text-sm tabular-nums">Danh sách đơn hàng ({filteredOrders.length})</span>
                 <button
-                  onClick={fetchLatestData}
+                  onClick={async () => {
+                    setIsRefreshing(true);
+                    await triggerSheetSync(false);
+                    await fetchLatestData();
+                  }}
                   className="text-xs font-semibold text-blue-600 hover:text-blue-700"
                 >
                   Làm mới

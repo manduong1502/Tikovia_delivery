@@ -4,6 +4,7 @@ import dotenv from 'dotenv';
 import { router as apiRouter } from './routes/api';
 import { pool } from './config/db';
 import { UPLOADS_DIR } from './utils/security';
+import { startGoogleSheetPolling } from './services/googleSyncService';
 
 dotenv.config();
 
@@ -40,10 +41,16 @@ const ensureDatabaseMigrations = async () => {
     await pool.query(`
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS pod_address TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS pod_timestamp BIGINT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_image TEXT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS route_id VARCHAR(100);
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_method VARCHAR(30) DEFAULT 'CASH';
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_settled BOOLEAN DEFAULT FALSE;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS shift_report_id VARCHAR(100);
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancel_reason TEXT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS completed_at_formatted VARCHAR(100);
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS overtime_string VARCHAR(100);
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS sync_google_status VARCHAR(20) DEFAULT 'SYNCED';
+      CREATE INDEX IF NOT EXISTS idx_orders_route_id ON orders(route_id);
 
       ALTER TABLE shift_reports ADD COLUMN IF NOT EXISTS order_ids JSONB DEFAULT '[]'::jsonb;
       ALTER TABLE shift_reports ADD COLUMN IF NOT EXISTS route_breakdown JSONB DEFAULT '[]'::jsonb;
@@ -84,6 +91,8 @@ const startServer = async () => {
     const dbTest = await pool.query('SELECT NOW()');
     console.log('✅ Connected to PostgreSQL successfully at:', dbTest.rows[0].now);
     await ensureDatabaseMigrations();
+    // Khởi chạy đồng bộ tự động hóa đơn KiotViet & dữ liệu lịch sử từ Google Sheets về PostgreSQL
+    startGoogleSheetPolling(20000);
   } catch (err) {
     console.warn('⚠️ Warning: PostgreSQL connection failed at startup. Will retry on queries.', err);
   }

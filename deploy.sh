@@ -34,10 +34,11 @@ echo "=========================================="
 echo "🔐 1b. KIỂM TRA KHÓA BẢO MẬT (.env)"
 echo "=========================================="
 # File .env chỉ nằm trên máy chủ (đã có trong .gitignore), không bao giờ đẩy lên GitHub
-if [ ! -f .env ] || ! grep -q '^JWT_SECRET=' .env; then
+if [ ! -f .env ] || ! sudo grep -q '^JWT_SECRET=' .env; then
   echo "Chưa có JWT_SECRET -> tự tạo khóa ngẫu nhiên 64 ký tự vào file .env"
   echo "JWT_SECRET=$(openssl rand -hex 32)" | sudo tee -a .env > /dev/null
-  sudo chmod 600 .env
+  sudo chown "$(id -u):$(id -g)" .env
+  chmod 600 .env
 else
   echo "Đã có JWT_SECRET trong .env (giữ nguyên)"
 fi

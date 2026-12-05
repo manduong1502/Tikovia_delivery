@@ -67,10 +67,15 @@ CREATE TABLE IF NOT EXISTS orders (
 -- Tự động nâng cấp bảng orders nếu database cũ đã tồn tại
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS pod_address TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS pod_timestamp BIGINT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_image TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS route_id VARCHAR(100);
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_method VARCHAR(30) DEFAULT 'CASH';
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_settled BOOLEAN DEFAULT FALSE;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS shift_report_id VARCHAR(100);
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancel_reason TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS completed_at_formatted VARCHAR(100);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS overtime_string VARCHAR(100);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS sync_google_status VARCHAR(20) DEFAULT 'SYNCED';
 
 -- Chỉ mục tối ưu truy vấn
 CREATE INDEX IF NOT EXISTS idx_orders_driver_id ON orders(driver_id);
