@@ -1,5 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Order, OrderStatus, GeoLocation, PaymentMethod, ProofOfDelivery, UserRole, parseFlexibleDate } from '../types';
+import {
+  Order,
+  OrderStatus,
+  GeoLocation,
+  PaymentMethod,
+  ProofOfDelivery,
+  UserRole,
+  parseFlexibleDate,
+  isPlaceholderCoord,
+  normalizeVNPhone,
+  getSmartMapSearchQuery
+} from '../types';
 import { calculateDistance, getCurrentLocation } from '../services/geoService';
 import { sendDriverLocation, removeDriverLocation } from '../services/trackingService';
 import { updateOrder, claimOrderByDriver } from '../services/mockDb';
@@ -253,7 +264,11 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
         currentLocation ||
         (await getCurrentLocation().catch(() => ({ lat: 0, lng: 0, timestamp: Date.now() })));
 
-      if (order.location && order.location.lat && order.location.lng && loc.lat !== 0) {
+      if (
+        order.location &&
+        !isPlaceholderCoord(order.location.lat, order.location.lng) &&
+        loc.lat !== 0
+      ) {
         const dist = calculateDistance(loc.lat, loc.lng, order.location.lat, order.location.lng);
         if (dist > CHECKIN_RADIUS_METERS * 1.5) {
           const confirmFar = window.confirm(
@@ -418,10 +433,11 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
   };
 
   const openGoogleMaps = async () => {
-    if (!order.location || !order.location.lat || !order.location.lng) {
-      setErrorMsg('Đơn hàng thiếu vị trí để mở bản đồ.');
-      return;
-    }
+    const hasPinnedCoords =
+      order.location && !isPlaceholderCoord(order.location.lat, order.location.lng);
+    const destinationParam = hasPinnedCoords
+      ? `${order.location.lat},${order.location.lng}`
+      : encodeURIComponent(getSmartMapSearchQuery(order));
 
     let currentLat = 0;
     let currentLng = 0;
@@ -437,7 +453,7 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
       } catch {}
     }
 
-    let mapUrl = `https://www.google.com/maps/dir/?api=1&destination=${order.location.lat},${order.location.lng}&travelmode=driving`;
+    let mapUrl = `https://www.google.com/maps/dir/?api=1&destination=${destinationParam}&travelmode=driving`;
     if (currentLat && currentLng) {
       mapUrl += `&origin=${currentLat},${currentLng}`;
     }
@@ -623,61 +639,69 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
         </div>
 
         {/* Customer Info */}
-        <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100">
-          <h3 className="text-gray-400 text-xs uppercase font-bold mb-2">Khách hàng</h3>
-          <p className="text-lg font-bold text-gray-900">{order.customerName}</p>
-          {order.customerPhone && (
-            <p className="text-blue-600 font-bold font-mono text-base my-1">{order.customerPhone}</p>
-          )}
-          <p className="text-gray-600 text-sm leading-relaxed">{order.address}</p>
+        {(() => {
+          const effectivePhone = normalizeVNPhone(
+            order.customerPhone,
+            `${order.customerName || ''} ${order.address || ''}`
+          );
+          return (
+            <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-200/80">
+              <h3 className="text-slate-400 text-xs font-semibold mb-1.5">Khách hàng</h3>
+              <p className="text-lg font-bold text-slate-900">{order.customerName}</p>
+              {effectivePhone && (
+                <p className="text-blue-600 font-bold tabular-nums text-base my-1">{effectivePhone}</p>
+              )}
+              <p className="text-slate-600 text-sm leading-relaxed">{order.address}</p>
 
-          <div className="grid grid-cols-2 gap-2.5 mt-4">
-            {order.customerPhone ? (
-              <a
-                href={`tel:${order.customerPhone}`}
-                className="bg-green-600 hover:bg-green-700 text-white py-2.5 rounded-xl font-bold text-sm shadow-sm transition-all flex items-center justify-center gap-1.5 active:scale-95"
-              >
-                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={2}
-                    d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z"
-                  />
-                </svg>
-                Gọi khách
-              </a>
-            ) : (
-              <button
-                disabled
-                className="bg-gray-100 text-gray-400 py-2.5 rounded-xl font-bold text-sm cursor-not-allowed"
-              >
-                Chưa có SĐT
-              </button>
-            )}
-            <button
-              onClick={() => {
-                if (order.customerPhone) {
-                  navigator.clipboard.writeText(order.customerPhone);
-                  alert('Đã chép số điện thoại!');
-                } else {
-                  alert('Không có số điện thoại để chép.');
-                }
-              }}
-              className="bg-blue-50 hover:bg-blue-100 py-2.5 rounded-xl text-blue-700 font-bold text-sm border border-blue-200 transition-colors flex items-center justify-center gap-1.5 active:scale-95"
-            >
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
-                />
-              </svg>
-              Copy SĐT
-            </button>
-          </div>
-        </div>
+              <div className="grid grid-cols-2 gap-2.5 mt-4">
+                {effectivePhone ? (
+                  <a
+                    href={`tel:${effectivePhone}`}
+                    className="bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 rounded-xl font-bold text-sm shadow-sm transition-all flex items-center justify-center gap-1.5 active:scale-95"
+                  >
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth={2}
+                        d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z"
+                      />
+                    </svg>
+                    Gọi khách
+                  </a>
+                ) : (
+                  <button
+                    disabled
+                    className="bg-slate-100 text-slate-400 py-2.5 rounded-xl font-bold text-sm cursor-not-allowed"
+                  >
+                    Chưa có SĐT
+                  </button>
+                )}
+                <button
+                  onClick={() => {
+                    if (effectivePhone) {
+                      navigator.clipboard.writeText(effectivePhone);
+                      alert('Đã chép số điện thoại!');
+                    } else {
+                      alert('Không có số điện thoại để chép.');
+                    }
+                  }}
+                  className="bg-blue-50 hover:bg-blue-100 py-2.5 rounded-xl text-blue-700 font-bold text-sm border border-blue-200 transition-colors flex items-center justify-center gap-1.5 active:scale-95"
+                >
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={2}
+                      d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
+                    />
+                  </svg>
+                  Copy SĐT
+                </button>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Order Value, Items & Note */}
         <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 space-y-3">
@@ -949,6 +973,22 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
                       }}
                       className="w-full p-3 border border-gray-300 rounded-xl tabular-nums text-lg focus:ring-2 focus:ring-green-500 outline-none bg-white text-black font-bold"
                     />
+                    <div className="flex gap-2 mt-2">
+                      <button
+                        type="button"
+                        onClick={() => setCollectedAmount((order.orderValue || 0).toLocaleString('en-US'))}
+                        className="flex-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 active:scale-95 transition-transform tabular-nums"
+                      >
+                        Thu đủ ({(order.orderValue || 0).toLocaleString()}đ)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCollectedAmount('0')}
+                        className="flex-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200 active:scale-95 transition-transform"
+                      >
+                        0đ (Công nợ / Đã TT)
+                      </button>
+                    </div>
                     {(() => {
                       const typed = parseInt(String(collectedAmount).replace(/\D/g, ''), 10);
                       if (isNaN(typed)) return null;

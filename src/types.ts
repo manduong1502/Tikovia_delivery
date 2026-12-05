@@ -270,6 +270,61 @@ export const getOrderActualCOD = (order: Order): number | null => {
 };
 
 /**
+ * Kiểm tra tọa độ mặc định/giả (VD: 10.762622, 106.660172 ở TP.HCM do script KiotViet gán sẵn khi "Tại cửa hàng",
+ * hoặc tọa độ tâm Đà Nẵng mặc định khi chưa ghim vị trí thật).
+ */
+export const isPlaceholderCoord = (lat?: number | null, lng?: number | null): boolean => {
+  if (!lat || !lng || isNaN(lat) || isNaN(lng)) return true;
+  if (Math.abs(lat - 10.762622) < 0.005 && Math.abs(lng - 106.660172) < 0.005) return true;
+  if (Math.abs(lat - 16.047079) < 0.0005 && Math.abs(lng - 108.20623) < 0.0005) return true;
+  return false;
+};
+
+/**
+ * Chuẩn hóa SĐT Việt Nam từ dữ liệu KiotViet / Google Sheets:
+ * - Bỏ ký tự thừa cuối chuỗi (VD: "0905481238." -> "0905481238")
+ * - Khôi phục số 0 đầu bị Google Sheets làm mất (VD: "975977617" -> "0975977617")
+ * - Nếu ô SĐT trống mà thu ngân ghi SĐT ngay trong Tên KH / Địa chỉ (VD: "121 Ngô Gia Tự 0834590979") -> tự tách SĐT ra để tài xế bấm gọi ngay
+ */
+export const normalizeVNPhone = (rawPhone?: any, fallbackText?: string): string => {
+  const cleaned = String(rawPhone ?? '').replace(/[^\d+]/g, '');
+  if (/^0\d{9,10}$/.test(cleaned)) return cleaned;
+  if (/^[35789]\d{8}$/.test(cleaned)) return `0${cleaned}`;
+  if (cleaned.length >= 9) return cleaned;
+
+  if (fallbackText) {
+    const match = String(fallbackText).match(/\b(0[35789]\d{8})\b/);
+    if (match) return match[1];
+  }
+  return '';
+};
+
+/**
+ * Tạo chuỗi tìm kiếm địa chỉ thông minh trên Google Maps cho các hóa đơn KiotViet có địa chỉ "Tại cửa hàng"
+ * (thu ngân thường ghi địa chỉ thật trong ô Tên khách hàng, VD: "192 Nguyễn Phước Lan Bún Bò Sơn Thủy")
+ */
+export const getSmartMapSearchQuery = (order: Pick<Order, 'customerName' | 'address'>): string => {
+  const addr = String(order.address || '').trim();
+  const isCounterPlaceholder = !addr || addr.toLowerCase() === 'tại cửa hàng' || addr === '---';
+
+  let base = isCounterPlaceholder ? String(order.customerName || '').trim() : addr;
+  // Loại bỏ SĐT hoặc ghi chú giao hàng khỏi câu tìm đường để Google Maps định vị chuẩn hơn
+  base = base
+    .replace(/\b(sdt|sđt)\s*[:.]?\s*0?\d{8,10}\.?/gi, '')
+    .replace(/\b0[35789]\d{8}\b\.?/g, '')
+    .replace(/\b(không giao bill|bỏ hàng.*|lấy tiền.*)\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[-–,\s]+|[-–,\s]+$/g, '')
+    .trim();
+
+  if (!base) base = addr || order.customerName || 'Đà Nẵng';
+  if (!/đà nẵng|quảng nam|việt nam/i.test(base)) {
+    base = `${base}, Đà Nẵng`;
+  }
+  return base;
+};
+
+/**
  * Chuẩn hóa tên hiển thị hình thức thanh toán
  */
 export const formatPaymentMethod = (method?: string | null): string => {

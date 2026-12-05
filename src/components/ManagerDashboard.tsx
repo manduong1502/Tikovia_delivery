@@ -12,7 +12,8 @@ import {
   parseFlexibleDate,
   getOrderActualCOD,
   formatPaymentMethod,
-  matchesOrderDateFilter
+  matchesOrderDateFilter,
+  isPlaceholderCoord
 } from '../types';
 import { createDriver, getAllUsers, updateUser, deleteUser, getCurrentUser } from '../services/authService';
 import {
@@ -582,8 +583,11 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
   // --- MAP EFFECT ---
   useEffect(() => {
     if (activeTab === 'MAP' && mapContainerRef.current && !mapInstanceRef.current) {
-      const centerLat = filteredOrders.length > 0 ? filteredOrders[0].location.lat : 16.047079;
-      const centerLng = filteredOrders.length > 0 ? filteredOrders[0].location.lng : 108.20623;
+      const pinnedOrders = filteredOrders.filter(
+        (o) => o.location && !isPlaceholderCoord(o.location.lat, o.location.lng)
+      );
+      const centerLat = pinnedOrders.length > 0 ? pinnedOrders[0].location.lat : 16.0544;
+      const centerLng = pinnedOrders.length > 0 ? pinnedOrders[0].location.lng : 108.2022;
 
       const map = L.map(mapContainerRef.current).setView([centerLat, centerLng], 13);
       L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -594,8 +598,8 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
       setTimeout(() => {
         try {
           map.invalidateSize(true);
-          if (filteredOrders.length > 0) {
-            const bounds = L.latLngBounds(filteredOrders.map((o) => [o.location.lat, o.location.lng]));
+          if (pinnedOrders.length > 0) {
+            const bounds = L.latLngBounds(pinnedOrders.map((o) => [o.location.lat, o.location.lng]));
             map.fitBounds(bounds, { padding: [50, 50] });
           }
         } catch {}
@@ -612,7 +616,10 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
       });
 
       const markers = L.featureGroup();
-      filteredOrders.forEach((order: Order) => {
+      const pinnedOrders = filteredOrders.filter(
+        (o) => o.location && !isPlaceholderCoord(o.location.lat, o.location.lng)
+      );
+      pinnedOrders.forEach((order: Order) => {
         if (!order.location || !order.location.lat || !order.location.lng) return;
         let color = '#3b82f6';
         if (order.status === OrderStatus.DELIVERED) color = '#22c55e';
@@ -638,7 +645,7 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
         );
         markers.addLayer(marker);
       });
-      if (filteredOrders.length > 0) markers.addTo(map);
+      if (pinnedOrders.length > 0) markers.addTo(map);
 
       liveDrivers.forEach((driver) => {
         if (driver.lat && driver.lng) {

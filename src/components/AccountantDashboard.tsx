@@ -12,7 +12,8 @@ import {
     getShiftReportCash,
     getShiftReportBank,
     getShiftReportNetCash,
-    isShiftReportConfirmed
+    isShiftReportConfirmed,
+    isPlaceholderCoord
 } from '../types';
 import { computeCashbook, SUMMARY_CALC_VERSION } from '../services/cashbook';
 import {
@@ -188,8 +189,11 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
 
     useEffect(() => {
         if (activeTab === 'MAP' && mapContainerRef.current && !mapInstanceRef.current) {
-            const centerLat = ordersData.length > 0 ? ordersData[0].location.lat : 16.0471;
-            const centerLng = ordersData.length > 0 ? ordersData[0].location.lng : 108.2068;
+            const pinnedToday = ordersData.filter(
+                o => isTodayDate(o.createdAt) && o.location && !isPlaceholderCoord(o.location.lat, o.location.lng)
+            );
+            const centerLat = pinnedToday.length > 0 ? pinnedToday[0].location.lat : 16.0544;
+            const centerLng = pinnedToday.length > 0 ? pinnedToday[0].location.lng : 108.2022;
 
             const map = L.map(mapContainerRef.current).setView([centerLat, centerLng], 13);
             L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -200,9 +204,8 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
             setTimeout(() => {
                 try {
                     map.invalidateSize(true);
-                    const todayMapOrders = ordersData.filter(o => isTodayDate(o.createdAt) && o.location.lat && o.location.lng);
-                    if (todayMapOrders.length > 0) {
-                        const bounds = L.latLngBounds(todayMapOrders.map(o => [o.location.lat, o.location.lng]));
+                    if (pinnedToday.length > 0) {
+                        const bounds = L.latLngBounds(pinnedToday.map(o => [o.location.lat, o.location.lng]));
                         map.fitBounds(bounds, { padding: [50, 50] });
                     }
                 } catch (e) {
@@ -220,7 +223,9 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
             });
 
             const markers = L.featureGroup();
-            const todayMapOrders = ordersData.filter(o => isTodayDate(o.createdAt) && o.location.lat && o.location.lng);
+            const todayMapOrders = ordersData.filter(
+                o => isTodayDate(o.createdAt) && o.location && !isPlaceholderCoord(o.location.lat, o.location.lng)
+            );
             todayMapOrders.forEach((order: Order) => {
                 let color = '#3b82f6';
                 if (order.status === OrderStatus.DELIVERED) color = '#22c55e';

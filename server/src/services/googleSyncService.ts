@@ -90,6 +90,30 @@ export function parseSheetDateToISO(input: any): string {
 
 const cleanStr = (val: any, maxLen: number): string => String(val ?? '').trim().slice(0, maxLen);
 
+/** Chuẩn hóa SĐT KiotViet / Google Sheets (thêm lại số 0 đầu bị mất, bỏ dấu chấm thừa, tự tách SĐT ghi trong tên KH) */
+function normalizeSheetPhone(rawPhone: any, fallbackText?: any): string {
+  const digits = String(rawPhone ?? '').replace(/[^\d+]/g, '');
+  if (/^0\d{9,10}$/.test(digits)) return digits;
+  if (/^[35789]\d{8}$/.test(digits)) return `0${digits}`;
+  if (digits.length >= 9) return digits.slice(0, 50);
+  if (fallbackText) {
+    const m = String(fallbackText).match(/\b(0[35789]\d{8})\b/);
+    if (m) return m[1];
+  }
+  return '';
+}
+
+/** Loại bỏ tọa độ mặc định TP.HCM (10.762622, 106.660172) do script KiotViet gán cứng khi không có tọa độ */
+function sanitizeSheetCoords(loc: any): { lat: number | null; lng: number | null } {
+  const lat = loc?.lat !== undefined && loc?.lat !== null && loc?.lat !== '' ? Number(loc.lat) : null;
+  const lng = loc?.lng !== undefined && loc?.lng !== null && loc?.lng !== '' ? Number(loc.lng) : null;
+  if (!lat || !lng || isNaN(lat) || isNaN(lng)) return { lat: null, lng: null };
+  if (Math.abs(lat - 10.762622) < 0.005 && Math.abs(lng - 106.660172) < 0.005) {
+    return { lat: null, lng: null };
+  }
+  return { lat, lng };
+}
+
 let isPullSyncRunning = false;
 let hasCompletedFullBootstrap = false;
 
@@ -179,13 +203,12 @@ export async function syncFromGoogleSheetToPostgres(mode: 'FULL' | 'RECENT' = 'R
       for (const c of sheetCustomers) {
         if (!c || !c.name) continue;
         const cid = cleanStr(c.id || `CUST-${Date.now()}-${Math.floor(Math.random() * 1000)}`, 100);
-        const lat = c.location?.lat !== undefined ? Number(c.location.lat) || null : null;
-        const lng = c.location?.lng !== undefined ? Number(c.location.lng) || null : null;
+        const coords = sanitizeSheetCoords(c.location);
         const r = await query(
           `INSERT INTO customers (id, name, phone, address, lat, lng)
            VALUES ($1, $2, $3, $4, $5, $6)
            ON CONFLICT (id) DO NOTHING`,
-          [cid, cleanStr(c.name, 150), cleanStr(c.phone, 50), String(c.address ?? '').trim(), lat, lng]
+          [cid, cleanStr(c.name, 150), normalizeSheetPhone(c.phone, c.name), String(c.address ?? '').trim(), coords.lat, coords.lng]
         );
         importedCustomers += r.rowCount || 0;
       }
@@ -280,10 +303,11 @@ export async function syncFromGoogleSheetToPostgres(mode: 'FULL' | 'RECENT' = 'R
         for (const o of chunk) {
           const id = cleanStr(o.id, 100);
           const customerName = cleanStr(o.customerName || 'Khách lẻ', 150);
-          const customerPhone = cleanStr(o.customerPhone, 50);
           const address = String(o.address ?? '').trim();
-          const lat = o.location?.lat !== undefined ? Number(o.location.lat) || null : null;
-          const lng = o.location?.lng !== undefined ? Number(o.location.lng) || null : null;
+          const customerPhone = cleanStr(normalizeSheetPhone(o.customerPhone, `${customerName} ${address}`), 50);
+          const coords = sanitizeSheetCoords(o.location);
+          const lat = coords.lat;
+          const lng = coords.lng;
           const orderValue = Number(o.orderValue ?? o.totalAmount ?? 0) || 0;
           const rawStatus = cleanStr(o.status || 'ASSIGNED', 30).toUpperCase();
           const status = VALID_STATUSES.has(rawStatus) ? rawStatus : 'ASSIGNED';

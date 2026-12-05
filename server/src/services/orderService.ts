@@ -253,6 +253,8 @@ export const orderService = {
       podSignature?: string;
       podAddress?: string;
       podTimestamp?: number;
+      podLat?: number;
+      podLng?: number;
       note?: string;
       codAmount?: number;
       paymentMethod?: string;
@@ -296,6 +298,13 @@ export const orderService = {
     if (podData?.podTimestamp !== undefined) {
       fields.push(`pod_timestamp = $${idx++}`);
       values.push(podData.podTimestamp);
+    }
+    if (podData?.podLat && podData?.podLng) {
+      // Nếu đơn KiotViet chưa có tọa độ thật, lưu luôn tọa độ thực tế nơi tài xế chụp ảnh giao hàng
+      fields.push(`lat = COALESCE(lat, $${idx++})`);
+      values.push(Number(podData.podLat));
+      fields.push(`lng = COALESCE(lng, $${idx++})`);
+      values.push(Number(podData.podLng));
     }
     if (podData?.note !== undefined) {
       fields.push(`note = $${idx++}`);

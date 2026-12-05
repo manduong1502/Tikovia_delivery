@@ -187,6 +187,8 @@ export const updateOrder = async (updatedOrder: Order): Promise<Order> => {
           podSignature: (updatedOrder.proofOfDelivery as any)?.signature,
           podAddress: updatedOrder.proofOfDelivery?.address,
           podTimestamp: updatedOrder.proofOfDelivery?.timestamp,
+          podLat: updatedOrder.proofOfDelivery?.location?.lat,
+          podLng: updatedOrder.proofOfDelivery?.location?.lng,
           note: updatedOrder.note,
           codAmount: updatedOrder.codTransaction?.amount ?? updatedOrder.codAmount,
           paymentMethod: updatedOrder.codTransaction?.method || updatedOrder.paymentMethod || PaymentMethod.CASH,

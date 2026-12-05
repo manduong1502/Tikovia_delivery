@@ -95,8 +95,9 @@ Mở đơn hàng cần giao trong **`Nhiệm vụ của tôi`** và bấm theo t
    - Bấm **`Chụp ảnh xác nhận giao hàng (POD)`** → chụp kiện hàng tại cửa hàng hoặc phiếu khách ký nhận. Phần mềm sẽ tự in ngày giờ và vị trí giao hàng lên bức ảnh.
 4. **Bước 4 — Nhập tiền thực thu & Chọn đúng hình thức thanh toán:**
    - Kiểm tra ô **`Số tiền thực thu (VND)`**:
-     - Nếu thu đủ: giữ nguyên số tiền mặc định.
-     - Nếu khách trả thiếu / nợ lại một phần (ví dụ đơn `1,000,000đ` khách trả trước `800,000đ`): xóa và nhập đúng số thực cầm **`800,000`** → bấm xác nhận khi phần mềm hỏi lại.
+     - Nếu thu đủ: giữ nguyên mặc định (hoặc chạm nút **`Thu đủ`**).
+     - Nếu khách sỉ ký sổ công nợ hoặc đã thanh toán trước không thu tiền lúc giao: chạm nhanh nút **`0đ (Công nợ / Đã TT)`**.
+     - Nếu khách trả một phần (ví dụ đơn `1,000,000đ` khách trả trước `800,000đ`): nhập số thực cầm **`800,000`** → bấm xác nhận khi phần mềm hỏi lại.
    - **Chọn đúng `Hình thức thanh toán` (Rất quan trọng):**
      - **`Tiền mặt`**: Khách đưa tiền mặt cho tài xế cầm.
      - **`Chuyển khoản`** hoặc **`Mã QR`**: Khách chuyển tiền vào tài khoản ngân hàng công ty *(bắt buộc chọn đúng mục này để cuối ngày phần mềm KHÔNG tính khoản này vào tiền mặt bắt tài xế nộp)*.
