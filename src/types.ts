@@ -454,3 +454,231 @@ export const getShiftReportNetCash = (r: any): number => getShiftReportCash(r) -
 
 export const isShiftReportConfirmed = (r: any): boolean =>
   r?.status === 'Đã xác nhận' || r?.status === 'CONFIRMED' || r?.rawStatus === 'CONFIRMED';
+
+// ==========================================================
+// CHUẨN HÓA & TỰ ĐỘNG ĐÁNH SỐ TUYẾN (Tuyến 1 -> Tuyến 2 -> Tuyến 3...)
+// ==========================================================
+
+/** Tách số thứ tự N từ tên "Tuyến N" (VD: "Tuyến 1" -> 1, "Tuyến Hòa Xuân" -> null) */
+export const parseRouteNumber = (routeName?: string | null): number | null => {
+  const raw = String(routeName ?? '').trim();
+  const match = raw.match(/^tuyến\s*(\d+)$/i);
+  if (!match) return null;
+  const n = parseInt(match[1], 10);
+  return n > 0 ? n : null;
+};
+
+/** Kiểm tra tên tuyến rỗng hoặc tên tạm mặc định ("Tuyến mới", "Đơn lẻ / Chưa phân tuyến"...) */
+export const isGenericRoutePlaceholder = (routeName?: string | null): boolean => {
+  const raw = String(routeName ?? '').trim().toLowerCase();
+  if (!raw) return true;
+  return (
+    raw === 'tuyến mới' ||
+    raw === 'nộp tuyến' ||
+    raw === 'chưa đặt tên tuyến' ||
+    raw === 'đơn lẻ' ||
+    raw === 'chưa phân tuyến' ||
+    raw === 'đơn lẻ / chưa phân tuyến' ||
+    /^báo cáo tuyến(\s*\d+)?$/i.test(raw)
+  );
+};
+
+/** Sắp xếp danh sách tên tuyến theo đúng thứ tự Tuyến 1 -> Tuyến 2 -> Tuyến 3... */
+export const compareRouteNames = (a: string, b: string): number => {
+  const aGen = isGenericRoutePlaceholder(a);
+  const bGen = isGenericRoutePlaceholder(b);
+  if (aGen !== bGen) return aGen ? 1 : -1;
+  const nA = parseRouteNumber(a);
+  const nB = parseRouteNumber(b);
+  if (nA !== null && nB !== null) return nA - nB;
+  if (nA !== null) return -1;
+  if (nB !== null) return 1;
+  return a.localeCompare(b, 'vi');
+};
+
+const ACTIVE_ROUTE_STORAGE_PREFIX = 'tikovia_active_route_';
+
+export const getDriverPreferredRouteNumToday = (driverId?: string | null): number => {
+  if (!driverId || typeof window === 'undefined') return 0;
+  try {
+    const raw = localStorage.getItem(`${ACTIVE_ROUTE_STORAGE_PREFIX}${driverId}`);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.date === new Date().toDateString() && Number(parsed.routeNum) > 0) {
+      return Number(parsed.routeNum);
+    }
+    localStorage.removeItem(`${ACTIVE_ROUTE_STORAGE_PREFIX}${driverId}`);
+  } catch {}
+  return 0;
+};
+
+export const setDriverPreferredRouteNumToday = (driverId: string, routeNum: number): void => {
+  if (!driverId || typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(
+      `${ACTIVE_ROUTE_STORAGE_PREFIX}${driverId}`,
+      JSON.stringify({ date: new Date().toDateString(), routeNum })
+    );
+  } catch {}
+};
+
+/**
+ * Xác định Tuyến đang chạy & danh sách Tuyến đã khóa (đã chốt ca) trong ngày hôm nay của tài xế:
+ * - Nếu tài xế không chọn tuyến thủ công: mọi đơn tự động gắn vào Tuyến đang chạy CHO ĐẾN KHI nộp chốt ca tuyến đó.
+ * - Sau khi đã nộp chốt ca tuyến nào: tuyến đó bị KHÓA hoàn toàn, không còn đơn nào sau đó được gắn vào tuyến đã chốt nữa.
+ */
+export const computeDriverActiveRouteToday = (params: {
+  driverId?: string | null;
+  driverName?: string | null;
+  driverUsername?: string | null;
+  orders: Order[];
+  shiftReports?: any[];
+  ignoreLocalOverride?: boolean;
+}) => {
+  const driverId = String(params.driverId ?? '').trim();
+  const driverNameLower = String(params.driverName ?? '').trim().toLowerCase();
+  const driverUserLower = String(params.driverUsername ?? '').trim().toLowerCase();
+
+  const lockedNumsSet = new Set<number>();
+  const lockedNamesLowerSet = new Set<string>();
+  let maxLockedNum = 0;
+  let maxExistingRouteNum = 0;
+
+  // 1. Các tuyến đã nộp chốt ca trong hôm nay -> KHÓA VĨNH VIỄN trong ngày
+  if (Array.isArray(params.shiftReports)) {
+    const todayDriverReports = params.shiftReports.filter((r: any) => {
+      if (!isTodayDate(r?.createdAt || r?.timestamp)) return false;
+      if (driverId && r?.driverId && String(r.driverId) === driverId) return true;
+      if (driverUserLower && r?.driverUsername && String(r.driverUsername).toLowerCase() === driverUserLower) return true;
+      if (driverNameLower && r?.driverName && String(r.driverName).trim().toLowerCase() === driverNameLower) return true;
+      return false;
+    });
+
+    let totalSubmittedRoutes = 0;
+    let hasGenericSubmitted = false;
+    for (const r of todayDriverReports) {
+      const bList =
+        Array.isArray(r?.routeBreakdown) && r.routeBreakdown.length > 0
+          ? r.routeBreakdown
+          : [{ routeName: r?.shiftName }];
+      for (const b of bList) {
+        totalSubmittedRoutes += 1;
+        const cleanName = String(b?.routeName ?? '').replace(/^Nộp tuyến:\s*/i, '').trim();
+        const n = parseRouteNumber(cleanName);
+        if (n !== null) {
+          lockedNumsSet.add(n);
+          lockedNamesLowerSet.add(`tuyến ${n}`);
+          maxLockedNum = Math.max(maxLockedNum, n);
+          maxExistingRouteNum = Math.max(maxExistingRouteNum, n);
+        } else if (!isGenericRoutePlaceholder(cleanName)) {
+          lockedNamesLowerSet.add(cleanName.toLowerCase());
+        } else {
+          hasGenericSubmitted = true;
+        }
+      }
+    }
+    if (hasGenericSubmitted && totalSubmittedRoutes > maxLockedNum) {
+      for (let k = 1; k <= totalSubmittedRoutes; k++) {
+        lockedNumsSet.add(k);
+        lockedNamesLowerSet.add(`tuyến ${k}`);
+      }
+      maxLockedNum = Math.max(maxLockedNum, totalSubmittedRoutes);
+      maxExistingRouteNum = Math.max(maxExistingRouteNum, maxLockedNum);
+    }
+  }
+
+  // 2. Quét các đơn hôm nay của tài xế: tuyến nào có đơn isSettled = true cũng đã chốt ca -> KHÓA
+  const unsettledRouteOrderCounts = new Map<number, number>();
+  for (const o of params.orders || []) {
+    if (!isOrderActiveOrToday(o)) continue;
+    const matchDriver =
+      (driverId && o.driverId === driverId) ||
+      (!driverId && driverNameLower && String(o.driverName ?? '').trim().toLowerCase() === driverNameLower);
+    if (!matchDriver) continue;
+
+    const cleanRoute = String(o.routeId ?? '').trim();
+    const num = parseRouteNumber(cleanRoute);
+    if (num !== null) {
+      maxExistingRouteNum = Math.max(maxExistingRouteNum, num);
+    }
+
+    if (o.isSettled) {
+      if (num !== null) {
+        lockedNumsSet.add(num);
+        lockedNamesLowerSet.add(`tuyến ${num}`);
+        maxLockedNum = Math.max(maxLockedNum, num);
+      } else if (cleanRoute && !isGenericRoutePlaceholder(cleanRoute)) {
+        lockedNamesLowerSet.add(cleanRoute.toLowerCase());
+      }
+    } else if (o.status !== OrderStatus.CANCELED && num !== null) {
+      unsettledRouteOrderCounts.set(num, (unsettledRouteOrderCounts.get(num) || 0) + 1);
+    }
+  }
+
+  // Tìm tuyến chưa chốt ca đang mở nhỏ nhất (VD: chốt Tuyến 2 trước trong khi Tuyến 1 vẫn còn đơn chưa chốt -> giữ Tuyến 1; còn bình thường là maxLockedNum + 1)
+  let earliestOpenUnsettled: number | null = null;
+  unsettledRouteOrderCounts.forEach((count, num) => {
+    if (count > 0 && !lockedNumsSet.has(num)) {
+      if (earliestOpenUnsettled === null || num < earliestOpenUnsettled) {
+        earliestOpenUnsettled = num;
+      }
+    }
+  });
+
+  let fallbackUnlocked = maxLockedNum + 1;
+  while (lockedNumsSet.has(fallbackUnlocked)) {
+    fallbackUnlocked += 1;
+  }
+
+  const autoRouteNum = earliestOpenUnsettled ?? fallbackUnlocked;
+  const preferred = params.ignoreLocalOverride ? 0 : getDriverPreferredRouteNumToday(driverId);
+  const currentRouteNum =
+    preferred > 0 && !lockedNumsSet.has(preferred) ? preferred : autoRouteNum;
+
+  let nextStepRouteNum = Math.max(currentRouteNum, maxExistingRouteNum, maxLockedNum) + 1;
+  while (lockedNumsSet.has(nextStepRouteNum)) {
+    nextStepRouteNum += 1;
+  }
+
+  // Danh sách các Tuyến ĐÃ CHỐT CA (đã khóa) để hiển thị rõ trạng thái khóa
+  const lockedRouteNums = Array.from(lockedNumsSet).sort((a, b) => a - b);
+  const lockedRouteNames = lockedRouteNums.map((n) => `Tuyến ${n}`);
+
+  // Danh sách các Tuyến CHƯA CHỐT CA để tài xế bấm chọn trong chi tiết đơn
+  const upperCandidate = Math.max(currentRouteNum + 1, maxExistingRouteNum, fallbackUnlocked + 1);
+  const selectableNums: number[] = [];
+  for (let n = 1; n <= upperCandidate; n++) {
+    if (!lockedNumsSet.has(n)) {
+      selectableNums.push(n);
+    }
+  }
+  if (!selectableNums.includes(currentRouteNum)) {
+    selectableNums.push(currentRouteNum);
+    selectableNums.sort((a, b) => a - b);
+  }
+  const selectableRouteNames = selectableNums.map((n) => `Tuyến ${n}`);
+
+  const isRouteLocked = (routeName?: string | null): boolean => {
+    const clean = String(routeName ?? '').trim();
+    if (!clean) return false;
+    const n = parseRouteNumber(clean);
+    if (n !== null) return lockedNumsSet.has(n);
+    return lockedNamesLowerSet.has(clean.toLowerCase());
+  };
+
+  const hasUnsettledOrdersInCurrentRoute = (unsettledRouteOrderCounts.get(currentRouteNum) || 0) > 0;
+
+  return {
+    currentRouteNum,
+    currentRouteName: `Tuyến ${currentRouteNum}`,
+    nextStepRouteNum,
+    nextStepRouteName: `Tuyến ${nextStepRouteNum}`,
+    closedFloor: maxLockedNum,
+    activeOpenRouteNum: hasUnsettledOrdersInCurrentRoute ? currentRouteNum : null,
+    maxExistingRouteNum,
+    lockedRouteNums,
+    lockedRouteNames,
+    selectableRouteNames,
+    isRouteLocked
+  };
+};

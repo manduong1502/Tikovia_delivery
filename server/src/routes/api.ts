@@ -270,7 +270,25 @@ router.put('/orders/:id', requireRoles(MANAGER), async (req, res) => {
     res.json(updated);
   } catch (error: any) {
     console.error('Update order full error:', error);
-    res.status(500).json({ error: error.message || 'Failed to update order' });
+    const code = error.statusCode || 500;
+    res.status(code).json({ error: error.message || 'Failed to update order' });
+  }
+});
+
+router.put('/orders/:id/route', requireRoles(MANAGER, DRIVER), async (req, res) => {
+  const { id } = req.params;
+  const me = currentUser(req);
+  const routeId = typeof req.body?.routeId === 'string' ? req.body.routeId.trim() : '';
+  try {
+    const updated = await orderService.updateOrderRoute(id, routeId, {
+      id: me.id,
+      fullName: me.fullName,
+      role: me.role
+    });
+    res.json(updated);
+  } catch (error: any) {
+    const code = error.statusCode || 500;
+    res.status(code).json({ error: error.message || 'Không thể đổi tuyến cho đơn hàng' });
   }
 });
 
@@ -292,7 +310,8 @@ router.put('/orders/:id/status', requireRoles(MANAGER, DRIVER), async (req, res)
     paymentMethod,
     cancelReason,
     completedAtFormatted,
-    overtimeString
+    overtimeString,
+    routeId
   } = req.body;
   let { driverId, driverName } = req.body;
   try {
@@ -310,7 +329,12 @@ router.put('/orders/:id/status', requireRoles(MANAGER, DRIVER), async (req, res)
       const unassigned = !existing.driver_id || existing.driver_id === '' || existing.driver_id === 'unknown';
       if (unassigned) {
         // Đơn chưa ai nhận: nhận đơn trước (có kiểm tra tranh chấp) rồi mới cập nhật
-        await orderService.claimOrder(id, me.id, me.fullName || 'Tài xế');
+        await orderService.claimOrder(
+          id,
+          me.id,
+          me.fullName || 'Tài xế',
+          typeof routeId === 'string' ? routeId.trim() : undefined
+        );
       } else if (existing.driver_id !== me.id) {
         return res.status(403).json({ error: 'Đơn hàng này đang do tài xế khác phụ trách.' });
       }
@@ -333,7 +357,8 @@ router.put('/orders/:id/status', requireRoles(MANAGER, DRIVER), async (req, res)
       completedAtFormatted,
       overtimeString,
       driverId,
-      driverName
+      driverName,
+      routeId: typeof routeId === 'string' ? routeId.trim() : undefined
     });
     res.json(updated);
   } catch (error: any) {
@@ -346,9 +371,10 @@ router.put('/orders/:id/status', requireRoles(MANAGER, DRIVER), async (req, res)
 router.post('/orders/:id/claim', requireRoles(DRIVER), async (req, res) => {
   const { id } = req.params;
   const me = currentUser(req);
+  const preferredRouteId = typeof req.body?.routeId === 'string' ? req.body.routeId.trim() : undefined;
   try {
     // Nhận đơn luôn dưới tên tài khoản đang đăng nhập (không tin driverId do điện thoại gửi lên)
-    const updated = await orderService.claimOrder(id, me.id, me.fullName || 'Tài xế');
+    const updated = await orderService.claimOrder(id, me.id, me.fullName || 'Tài xế', preferredRouteId);
     res.json(updated);
   } catch (error: any) {
     const status = error.statusCode || 500;

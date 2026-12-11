@@ -27,6 +27,195 @@ export const formatVNDateOnly = (input?: Date | string | number): string => {
   });
 };
 
+export const formatVNDateKey = (input?: Date | string | number): string => {
+  const d = input ? new Date(input) : new Date();
+  if (isNaN(d.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(d);
+  const y = parts.find((p) => p.type === 'year')?.value || '';
+  const m = parts.find((p) => p.type === 'month')?.value || '';
+  const day = parts.find((p) => p.type === 'day')?.value || '';
+  return y && m && day ? `${y}-${m}-${day}` : '';
+};
+
+export const parseRouteNum = (routeName?: string | null): number | null => {
+  const raw = String(routeName ?? '').trim();
+  const m = raw.match(/^tuyến\s*(\d+)$/i);
+  if (!m) return null;
+  const n = parseInt(m[1], 10);
+  return n > 0 ? n : null;
+};
+
+export const isGenericRoute = (routeName?: string | null): boolean => {
+  const raw = String(routeName ?? '').trim().toLowerCase();
+  if (!raw) return true;
+  return (
+    raw === 'tuyến mới' ||
+    raw === 'nộp tuyến' ||
+    raw === 'chưa đặt tên tuyến' ||
+    raw === 'đơn lẻ' ||
+    raw === 'chưa phân tuyến' ||
+    raw === 'đơn lẻ / chưa phân tuyến' ||
+    /^báo cáo tuyến(\s*\d+)?$/i.test(raw)
+  );
+};
+
+/**
+ * Ngữ cảnh Tuyến trong ngày hôm nay của một tài xế trên PostgreSQL:
+ * - Chỉ các Tuyến ĐÃ NỘP CHỐT CA (shift_reports hôm nay hoặc có đơn is_settled = TRUE hôm nay) mới bị KHÓA.
+ * - Khi chưa nộp chốt ca: mọi đơn chưa chọn tuyến sẽ tự động gắn vào Tuyến đang chạy.
+ * - Sau khi đã chốt ca tuyến nào: tuyến đó bị khóa hoàn toàn, không còn đơn nào sau đó được gắn vào tuyến đó nữa.
+ */
+export const getDriverRouteContextToday = async (driverId: string, driverName?: string | null) => {
+  const lockedNums = new Set<number>();
+  const lockedNamesLower = new Set<string>();
+  let maxLockedNum = 0;
+
+  // 1. Các tuyến đã nộp chốt ca hôm nay của tài xế -> KHÓA
+  const shiftRes = await query(
+    `
+    SELECT shift_name, route_breakdown
+    FROM shift_reports
+    WHERE (driver_id = $1 OR ($2::text != '' AND LOWER(TRIM(driver_name)) = LOWER(TRIM($2::text))))
+      AND created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh') AT TIME ZONE 'Asia/Ho_Chi_Minh')
+  `,
+    [driverId, driverName || '']
+  );
+
+  let totalSubmittedRoutes = 0;
+  let hasGenericSubmitted = false;
+  for (const sr of shiftRes.rows) {
+    const bList =
+      Array.isArray(sr.route_breakdown) && sr.route_breakdown.length > 0
+        ? sr.route_breakdown
+        : [{ routeName: String(sr.shift_name || '').replace(/^Nộp tuyến:\s*/i, '').trim() }];
+    for (const b of bList) {
+      totalSubmittedRoutes += 1;
+      const cleanName = String(b?.routeName || '').trim();
+      const n = parseRouteNum(cleanName);
+      if (n !== null) {
+        lockedNums.add(n);
+        lockedNamesLower.add(`tuyến ${n}`);
+        maxLockedNum = Math.max(maxLockedNum, n);
+      } else if (!isGenericRoute(cleanName)) {
+        lockedNamesLower.add(cleanName.toLowerCase());
+      } else {
+        hasGenericSubmitted = true;
+      }
+    }
+  }
+  if (hasGenericSubmitted && totalSubmittedRoutes > maxLockedNum) {
+    for (let k = 1; k <= totalSubmittedRoutes; k++) {
+      lockedNums.add(k);
+      lockedNamesLower.add(`tuyến ${k}`);
+    }
+    maxLockedNum = Math.max(maxLockedNum, totalSubmittedRoutes);
+  }
+
+  // 2. Các đơn hôm nay của tài xế: tuyến nào đã is_settled = TRUE cũng đã chốt ca -> KHÓA
+  const ordRes = await query(
+    `
+    SELECT route_id, status, COALESCE(is_settled, FALSE) AS is_settled
+    FROM orders
+    WHERE driver_id = $1
+      AND (
+        created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh') AT TIME ZONE 'Asia/Ho_Chi_Minh')
+        OR (
+          status = 'DELIVERED'
+          AND pod_timestamp IS NOT NULL
+          AND pod_timestamp >= EXTRACT(EPOCH FROM (date_trunc('day', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh') AT TIME ZONE 'Asia/Ho_Chi_Minh')) * 1000
+        )
+      )
+  `,
+    [driverId]
+  );
+
+  const unsettledRouteCounts = new Map<number, number>();
+  for (const row of ordRes.rows) {
+    const cleanRoute = String(row.route_id || '').trim();
+    const num = parseRouteNum(cleanRoute);
+    if (row.is_settled) {
+      if (num !== null) {
+        lockedNums.add(num);
+        lockedNamesLower.add(`tuyến ${num}`);
+        maxLockedNum = Math.max(maxLockedNum, num);
+      } else if (cleanRoute && !isGenericRoute(cleanRoute)) {
+        lockedNamesLower.add(cleanRoute.toLowerCase());
+      }
+    } else if (row.status !== 'CANCELED' && num !== null) {
+      unsettledRouteCounts.set(num, (unsettledRouteCounts.get(num) || 0) + 1);
+    }
+  }
+
+  let earliestOpenUnsettled: number | null = null;
+  unsettledRouteCounts.forEach((count, num) => {
+    if (count > 0 && !lockedNums.has(num)) {
+      if (earliestOpenUnsettled === null || num < earliestOpenUnsettled) {
+        earliestOpenUnsettled = num;
+      }
+    }
+  });
+
+  let fallbackUnlocked = maxLockedNum + 1;
+  while (lockedNums.has(fallbackUnlocked)) {
+    fallbackUnlocked += 1;
+  }
+
+  const activeRouteNum = earliestOpenUnsettled ?? fallbackUnlocked;
+  const activeRunningRouteName = `Tuyến ${activeRouteNum}`;
+
+  const isRouteLocked = (routeName?: string | null): boolean => {
+    const clean = String(routeName ?? '').trim();
+    if (!clean) return false;
+    const n = parseRouteNum(clean);
+    if (n !== null) return lockedNums.has(n);
+    return lockedNamesLower.has(clean.toLowerCase());
+  };
+
+  return {
+    lockedNums,
+    lockedNamesLower,
+    maxLockedNum,
+    activeRouteNum,
+    activeRunningRouteName,
+    isRouteLocked
+  };
+};
+
+export const resolveActiveDriverRouteToday = async (
+  driverId: string,
+  driverName?: string | null,
+  preferredRouteId?: string | null,
+  options?: { strictRejectLocked?: boolean }
+): Promise<string> => {
+  const ctx = await getDriverRouteContextToday(driverId, driverName);
+
+  const cleanPref = String(preferredRouteId ?? '').trim();
+  if (cleanPref && !isGenericRoute(cleanPref)) {
+    const prefNum = parseRouteNum(cleanPref);
+    const normalizedCandidate = prefNum !== null ? `Tuyến ${prefNum}` : cleanPref;
+
+    if (ctx.isRouteLocked(normalizedCandidate)) {
+      if (options?.strictRejectLocked) {
+        const lockedErr: any = new Error(
+          `${normalizedCandidate} đã nộp chốt ca trong hôm nay nên đã khóa, không thể gắn thêm đơn vào tuyến này!`
+        );
+        lockedErr.statusCode = 409;
+        throw lockedErr;
+      }
+      return ctx.activeRunningRouteName;
+    }
+
+    return normalizedCandidate;
+  }
+
+  return ctx.activeRunningRouteName;
+};
+
 // ==========================================================
 // 1. ORDERS SERVICE
 // ==========================================================
@@ -173,7 +362,14 @@ export const orderService = {
     const rawOrderImage = orderData.orderImage || orderData.order_image || null;
     const storedOrderImage = rawOrderImage ? saveBase64ImageIfPresent(rawOrderImage, 'order') : null;
 
-    const routeId = orderData.routeId || orderData.route_id || '';
+    const rawRouteId = String(orderData.routeId ?? orderData.route_id ?? '').trim();
+    let routeId = '';
+    if (driverId) {
+      routeId = await resolveActiveDriverRouteToday(driverId, driverName, rawRouteId);
+    } else if (rawRouteId && !isGenericRoute(rawRouteId) && parseRouteNum(rawRouteId) === null) {
+      // Đơn chưa gán tài xế: chỉ giữ tên tuyến riêng (VD: "Tuyến Sơn Trà"), còn mặc định để trống cho tới khi tài xế nhận đơn
+      routeId = rawRouteId;
+    }
     const completedAtFormatted = orderData.completedAtFormatted || orderData.completed_at_formatted || '';
     const overtimeString = orderData.overtimeString || orderData.overtime_string || '';
 
@@ -272,11 +468,24 @@ export const orderService = {
       overtimeString?: string;
       driverId?: string;
       driverName?: string;
+      routeId?: string;
     }
   ) {
+    const existingRes = await query(
+      'SELECT driver_id, driver_name, route_id, COALESCE(is_settled, FALSE) AS is_settled FROM orders WHERE id = $1',
+      [id]
+    );
+    if (existingRes.rowCount === 0) {
+      throw new Error(`Order ${id} not found`);
+    }
+    const existingRow = existingRes.rows[0];
+
     const fields: string[] = ['status = $2', 'updated_at = NOW()'];
     const values: any[] = [id, status];
     let idx = 3;
+
+    let effectiveDriverId: string | null = existingRow.driver_id || null;
+    let effectiveDriverName: string | null = existingRow.driver_name || null;
 
     if (podData?.driverId !== undefined) {
       const cleanDriverId =
@@ -285,10 +494,29 @@ export const orderService = {
           : null;
       fields.push(`driver_id = $${idx++}`);
       values.push(cleanDriverId);
+      effectiveDriverId = cleanDriverId;
     }
     if (podData?.driverName !== undefined) {
       fields.push(`driver_name = $${idx++}`);
       values.push(podData.driverName || null);
+      effectiveDriverName = podData.driverName || null;
+    }
+
+    // Nếu đơn chưa nộp chốt ca và đã có tài xế: tự động gắn vào Tuyến đang chạy nếu quên chọn tuyến, hoặc tự nhảy sang tuyến kế tiếp nếu tuyến cũ trên đơn đã bị chốt ca
+    if (!existingRow.is_settled && effectiveDriverId) {
+      const requestedOrExistingRoute =
+        podData?.routeId !== undefined && String(podData.routeId).trim() !== ''
+          ? String(podData.routeId).trim()
+          : String(existingRow.route_id || '').trim();
+      const safeRouteId = await resolveActiveDriverRouteToday(
+        effectiveDriverId,
+        effectiveDriverName,
+        requestedOrExistingRoute
+      );
+      if (safeRouteId !== String(existingRow.route_id || '').trim()) {
+        fields.push(`route_id = $${idx++}`);
+        values.push(safeRouteId);
+      }
     }
     if (podData?.podImageUrl) {
       const savedPodUrl = saveBase64ImageIfPresent(podData.podImageUrl, 'pod');
@@ -432,8 +660,32 @@ export const orderService = {
       values.push(data.note);
     }
     if (data.routeId !== undefined) {
+      const curOrderRes = await query(
+        'SELECT driver_id, driver_name, COALESCE(is_settled, FALSE) AS is_settled FROM orders WHERE id = $1',
+        [id]
+      );
+      const curOrder = curOrderRes.rows[0];
+      if (curOrder && curOrder.is_settled && data.isSettled !== false) {
+        const settledErr: any = new Error('Đơn hàng này đã nộp chốt ca nên không thể đổi tuyến!');
+        settledErr.statusCode = 409;
+        throw settledErr;
+      }
+      const targetDriverId =
+        data.driverId !== undefined
+          ? data.driverId && data.driverId !== 'unknown' && data.driverId !== 'Chưa gán' && data.driverId !== ''
+            ? data.driverId
+            : null
+          : curOrder?.driver_id || null;
+      const targetDriverName = data.driverName !== undefined ? data.driverName : curOrder?.driver_name;
+
+      let resolvedRoute = String(data.routeId || '').trim();
+      if (targetDriverId && !(curOrder && curOrder.is_settled)) {
+        resolvedRoute = await resolveActiveDriverRouteToday(targetDriverId, targetDriverName, resolvedRoute, {
+          strictRejectLocked: Boolean(resolvedRoute && !isGenericRoute(resolvedRoute))
+        });
+      }
       fields.push(`route_id = $${idx++}`);
-      values.push(data.routeId);
+      values.push(resolvedRoute);
     }
     if (data.status !== undefined) {
       fields.push(`status = $${idx++}`);
@@ -475,8 +727,61 @@ export const orderService = {
     return updated;
   },
 
-  async claimOrder(id: string, driverId: string, driverName: string) {
-    const existing = await query('SELECT id, driver_id, driver_name, status FROM orders WHERE id = $1', [id]);
+  async updateOrderRoute(
+    id: string,
+    requestedRouteId: string,
+    actor: { id: string; fullName?: string; role: string }
+  ) {
+    const existingRes = await query(
+      'SELECT id, driver_id, driver_name, status, route_id, COALESCE(is_settled, FALSE) AS is_settled FROM orders WHERE id = $1',
+      [id]
+    );
+    if (existingRes.rowCount === 0) {
+      const notFound: any = new Error('Không tìm thấy đơn hàng');
+      notFound.statusCode = 404;
+      throw notFound;
+    }
+    const row = existingRes.rows[0];
+    if (row.is_settled) {
+      const settledErr: any = new Error('Đơn hàng này đã nộp chốt ca nên đã khóa tuyến, không thể thay đổi!');
+      settledErr.statusCode = 409;
+      throw settledErr;
+    }
+
+    let targetDriverId: string | null = row.driver_id || null;
+    let targetDriverName: string | null = row.driver_name || null;
+
+    if (actor.role === 'DRIVER') {
+      const unassigned =
+        !targetDriverId || targetDriverId === '' || targetDriverId === 'unknown' || targetDriverId === 'Chưa gán';
+      if (unassigned) {
+        return this.claimOrder(id, actor.id, actor.fullName || 'Tài xế', requestedRouteId);
+      }
+      if (targetDriverId !== actor.id) {
+        const forbidden: any = new Error('Đơn hàng này đang do tài xế khác phụ trách.');
+        forbidden.statusCode = 403;
+        throw forbidden;
+      }
+    }
+
+    const cleanReq = String(requestedRouteId ?? '').trim();
+    const finalRouteId = targetDriverId
+      ? await resolveActiveDriverRouteToday(targetDriverId, targetDriverName, cleanReq, {
+          strictRejectLocked: Boolean(cleanReq && !isGenericRoute(cleanReq))
+        })
+      : cleanReq;
+
+    const res = await query(
+      `UPDATE orders SET route_id = $2, updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [id, finalRouteId]
+    );
+    const updated = mapOrderToFrontend(res.rows[0]);
+    syncToGoogleSheetAsync('saveOrder', updated);
+    return updated;
+  },
+
+  async claimOrder(id: string, driverId: string, driverName: string, preferredRouteId?: string) {
+    const existing = await query('SELECT id, driver_id, driver_name, status, route_id FROM orders WHERE id = $1', [id]);
     if (existing.rows.length === 0) {
       const notFound: any = new Error('Không tìm thấy đơn hàng');
       notFound.statusCode = 404;
@@ -508,17 +813,28 @@ export const orderService = {
       return mapOrderToFrontend(current.rows[0]);
     }
 
+    // Tự động gắn vào Tuyến đang hoạt động của tài xế hôm nay (Tuyến 1 -> khi xong Tuyến 1 tự lên Tuyến 2...)
+    const existingCustomRoute =
+      row.route_id && !isGenericRoute(row.route_id) && parseRouteNum(row.route_id) === null
+        ? String(row.route_id).trim()
+        : '';
+    const targetRouteId = await resolveActiveDriverRouteToday(
+      driverId,
+      driverName,
+      preferredRouteId || existingCustomRoute
+    );
+
     // Cập nhật có điều kiện (nguyên tử): chỉ nhận được nếu đơn VẪN chưa có ai nhận tại thời điểm ghi
     const res = await query(
       `
       UPDATE orders 
-      SET driver_id = $2, driver_name = $3, status = 'ASSIGNED', updated_at = NOW()
+      SET driver_id = $2, driver_name = $3, route_id = $4, status = 'ASSIGNED', updated_at = NOW()
       WHERE id = $1
         AND (driver_id IS NULL OR driver_id = '' OR driver_id = 'unknown' OR driver_id = 'Chưa gán')
         AND status NOT IN ('DELIVERED', 'CANCELED')
       RETURNING *
     `,
-      [id, driverId, driverName]
+      [id, driverId, driverName, targetRouteId]
     );
     if (res.rowCount === 0) {
       const lost: any = new Error('Đơn hàng này vừa được tài xế khác nhận trước đó!');
@@ -533,14 +849,28 @@ export const orderService = {
   async assignDriver(id: string, driverId: string | null, driverName: string | null) {
     const cleanId = driverId && driverId !== 'unassigned' && driverId !== '' ? driverId : null;
     const cleanName = cleanId ? driverName : null;
+
+    const currentRes = await query('SELECT route_id FROM orders WHERE id = $1', [id]);
+    if (currentRes.rowCount === 0) {
+      throw new Error(`Order ${id} not found`);
+    }
+    const curRoute = String(currentRes.rows[0]?.route_id || '').trim();
+    let nextRoute = curRoute;
+    if (cleanId) {
+      const customOnly = !isGenericRoute(curRoute) && parseRouteNum(curRoute) === null ? curRoute : '';
+      nextRoute = await resolveActiveDriverRouteToday(cleanId, cleanName, customOnly);
+    } else if (isGenericRoute(curRoute) || parseRouteNum(curRoute) !== null) {
+      nextRoute = '';
+    }
+
     const res = await query(
       `
       UPDATE orders 
-      SET driver_id = $2, driver_name = $3, updated_at = NOW()
+      SET driver_id = $2, driver_name = $3, route_id = $4, updated_at = NOW()
       WHERE id = $1
       RETURNING *
     `,
-      [id, cleanId, cleanName]
+      [id, cleanId, cleanName, nextRoute]
     );
 
     if (res.rowCount === 0) {
@@ -931,15 +1261,70 @@ const toNumber = (v: any) => {
   return isNaN(n) ? 0 : n;
 };
 
-/** Tính tổng tiền từ danh sách đơn đã giao (dữ liệu gốc trên PostgreSQL) */
+/** Tìm tập con đơn hàng (ưu tiên theo thứ tự thời gian giao) có tổng COD khớp chính xác với số tiền của Tuyến */
+const findExactCodSubset = (candidates: any[], targetCod: number): any[] | null => {
+  const target = Math.round(targetCod);
+  if (target <= 0 || candidates.length === 0) return null;
+  const getCod = (o: any) => Math.round(Number(o.codTransaction?.amount ?? o.codAmount ?? o.orderValue ?? 0));
+
+  // 1. Ưu tiên dãy đơn liên tiếp tính từ đầu ca
+  let prefixSum = 0;
+  for (let i = 0; i < candidates.length; i++) {
+    prefixSum += getCod(candidates[i]);
+    if (Math.abs(prefixSum - target) <= 1) {
+      return candidates.slice(0, i + 1);
+    }
+  }
+
+  // 2. Kiểm tra trường hợp 1 tuyến chỉ có đúng 1 đơn
+  const single = candidates.find((c) => Math.abs(getCod(c) - target) <= 1);
+  if (single) return [single];
+
+  // 3. Tìm kiếm nhánh-cận có giới hạn bước cho tối đa 22 đơn trong ngày (< 0.3ms)
+  const pool = candidates.slice(0, 22);
+  const amounts = pool.map(getCod);
+  const suffix = new Array(pool.length + 1).fill(0);
+  for (let i = pool.length - 1; i >= 0; i--) {
+    suffix[i] = suffix[i + 1] + amounts[i];
+  }
+
+  let steps = 0;
+  const chosen: number[] = [];
+  const dfs = (idx: number, sum: number): boolean => {
+    if (Math.abs(sum - target) <= 1 && chosen.length > 0) return true;
+    if (idx >= pool.length || steps > 4000) return false;
+    if (sum > target + 1 || sum + suffix[idx] < target - 1) return false;
+    steps += 1;
+
+    if (amounts[idx] > 0 && sum + amounts[idx] <= target + 1) {
+      chosen.push(idx);
+      if (dfs(idx + 1, sum + amounts[idx])) return true;
+      chosen.pop();
+    }
+    return dfs(idx + 1, sum);
+  };
+
+  if (dfs(0, 0) && chosen.length > 0) {
+    return chosen.map((i) => pool[i]);
+  }
+  return null;
+};
+
+/** Tính tổng tiền và gom nhóm đơn theo từng Tuyến chuẩn hóa (Tuyến 1 -> Tuyến 2 -> Tuyến 3...) */
 export const summarizeSettledOrders = (
-  rows: Array<{ route_id?: string; cod_amount?: any; total_amount?: any; payment_method?: string }>
+  rows: Array<{ id?: string; route_id?: string; cod_amount?: any; total_amount?: any; payment_method?: string }>,
+  options?: { usedRouteNumbers?: Set<number>; startMaxNum?: number; clientRouteNames?: string[] }
 ) => {
   let totalCOD = 0;
   let totalCash = 0;
   let totalBank = 0;
   let totalOrderValue = 0;
-  const routes = new Map<string, { routeName: string; cod: number; cash: number; bank: number; count: number }>();
+
+  const rawBuckets = new Map<
+    string,
+    { rawName: string; cod: number; cash: number; bank: number; count: number; orderIds: string[] }
+  >();
+
   for (const row of rows) {
     const cod = toNumber(row.cod_amount);
     const bank = isBankMethod(row.payment_method);
@@ -947,21 +1332,95 @@ export const summarizeSettledOrders = (
     totalOrderValue += toNumber(row.total_amount);
     if (bank) totalBank += cod;
     else totalCash += cod;
-    const routeName = String(row.route_id || '').trim() || 'Đơn lẻ / Chưa phân tuyến';
-    const r = routes.get(routeName) || { routeName, cod: 0, cash: 0, bank: 0, count: 0 };
-    r.cod += cod;
-    if (bank) r.bank += cod;
-    else r.cash += cod;
-    r.count += 1;
-    routes.set(routeName, r);
+
+    const rawKey = String(row.route_id || '').trim();
+    const b = rawBuckets.get(rawKey) || { rawName: rawKey, cod: 0, cash: 0, bank: 0, count: 0, orderIds: [] };
+    b.cod += cod;
+    if (bank) b.bank += cod;
+    else b.cash += cod;
+    b.count += 1;
+    if (row.id) b.orderIds.push(String(row.id));
+    rawBuckets.set(rawKey, b);
   }
+
+  const sortedRaw = Array.from(rawBuckets.values()).sort((a, b) => {
+    const gA = isGenericRoute(a.rawName);
+    const gB = isGenericRoute(b.rawName);
+    if (gA !== gB) return gA ? 1 : -1;
+    const nA = parseRouteNum(a.rawName);
+    const nB = parseRouteNum(b.rawName);
+    if (nA !== null && nB !== null) return nA - nB;
+    return 0;
+  });
+
+  // Nếu các đơn chưa có tên tuyến mà tài xế gửi lên đúng 1 tên tuyến hợp lệ trên màn hình nộp ca
+  const clientNames = (options?.clientRouteNames || []).map((x) => String(x || '').trim()).filter(Boolean);
+  if (sortedRaw.length === 1 && isGenericRoute(sortedRaw[0].rawName) && clientNames.length === 1 && !isGenericRoute(clientNames[0])) {
+    sortedRaw[0].rawName = clientNames[0];
+  }
+
+  const used = options?.usedRouteNumbers ? new Set(options.usedRouteNumbers) : new Set<number>();
+  let maxNum = options?.startMaxNum ?? 0;
+  used.forEach((n) => {
+    if (n > maxNum) maxNum = n;
+  });
+
+  const finalMap = new Map<
+    string,
+    { routeName: string; cod: number; cash: number; bank: number; count: number; orderIds: string[] }
+  >();
+
+  for (const bucket of sortedRaw) {
+    let finalName = bucket.rawName;
+    if (isGenericRoute(finalName)) {
+      const next = maxNum + 1;
+      used.add(next);
+      maxNum = next;
+      finalName = `Tuyến ${next}`;
+    } else {
+      const parsed = parseRouteNum(finalName);
+      if (parsed !== null) {
+        if (!used.has(parsed)) {
+          used.add(parsed);
+          maxNum = Math.max(maxNum, parsed);
+          finalName = `Tuyến ${parsed}`;
+        } else {
+          const next = maxNum + 1;
+          used.add(next);
+          maxNum = next;
+          finalName = `Tuyến ${next}`;
+        }
+      } else {
+        maxNum += 1;
+      }
+    }
+
+    const existing = finalMap.get(finalName);
+    if (existing) {
+      existing.cod += bucket.cod;
+      existing.cash += bucket.cash;
+      existing.bank += bucket.bank;
+      existing.count += bucket.count;
+      existing.orderIds.push(...bucket.orderIds);
+    } else {
+      finalMap.set(finalName, {
+        routeName: finalName,
+        cod: bucket.cod,
+        cash: bucket.cash,
+        bank: bucket.bank,
+        count: bucket.count,
+        orderIds: [...bucket.orderIds]
+      });
+    }
+  }
+
   return {
     totalDelivered: rows.length,
     totalOrderValue,
     totalCOD,
     totalCash,
     totalBank,
-    routeBreakdown: Array.from(routes.values())
+    routeBreakdown: Array.from(finalMap.values())
   };
 };
 
@@ -1031,13 +1490,17 @@ export const shiftReportService = {
       }
     }
 
-    // Tải chi tiết các đơn hàng thuộc từng báo cáo chốt ca để Kế toán đối chiếu & bấm xem popup ngay khi duyệt
+    // 1. Tải các đơn hàng đã gắn trực tiếp với báo cáo (qua shift_report_id hoặc order_ids)
     const allReportIds = res.rows.map((r: any) => String(r.id)).filter(Boolean);
     const allOrderIdsFromJson = Array.from(
       new Set(
-        res.rows.flatMap((r: any) =>
-          Array.isArray(r.order_ids) ? r.order_ids.map((id: any) => String(id)).filter(Boolean) : []
-        )
+        res.rows.flatMap((r: any) => {
+          const direct = Array.isArray(r.order_ids) ? r.order_ids : [];
+          const fromRoutes = Array.isArray(r.route_breakdown)
+            ? r.route_breakdown.flatMap((b: any) => (Array.isArray(b?.orderIds) ? b.orderIds : []))
+            : [];
+          return [...direct, ...fromRoutes].map((id: any) => String(id)).filter(Boolean);
+        })
       )
     );
     const ordersByShiftId = new Map<string, any[]>();
@@ -1063,7 +1526,7 @@ export const shiftReportService = {
       }
     }
 
-    return res.rows.map((r: any) => {
+    const mappedReports = res.rows.map((r: any) => {
       const base = mapShiftReportRow(r, derivedById.get(r.id));
       const mergedMap = new Map<string, any>();
       (ordersByShiftId.get(r.id) || []).forEach((o) => mergedMap.set(o.id, o));
@@ -1076,6 +1539,327 @@ export const shiftReportService = {
         orders: Array.from(mergedMap.values())
       };
     });
+
+    // 2. Gom nhóm theo (tài xế + ngày VN) để chuẩn hóa tên Tuyến 1 -> Tuyến 2 -> Tuyến 3... theo đúng thứ tự thời gian
+    const dayGroups = new Map<string, any[]>();
+    const getDriverKey = (rep: any) =>
+      String(rep.driverId || rep.driverUsername || rep.driverName || 'unknown')
+        .trim()
+        .toLowerCase();
+
+    for (const rep of mappedReports) {
+      const dateKey = formatVNDateKey(rep.createdAt) || 'unknown-date';
+      const key = `${getDriverKey(rep)}__${dateKey}`;
+      const arr = dayGroups.get(key) || [];
+      arr.push(rep);
+      dayGroups.set(key, arr);
+    }
+
+    // Kiểm tra các báo cáo lịch sử đồng bộ từ Google Sheets chưa có order_ids để tự động khớp đơn DELIVERED cùng ngày của tài xế
+    const legacyFallbackDriverIds = new Set<string>();
+    const legacyFallbackDriverNames = new Set<string>();
+    let minLegacyTime = Infinity;
+    let maxLegacyTime = -Infinity;
+
+    for (const rep of mappedReports) {
+      if (rep.orders.length === 0 && (rep.totalDelivered > 0 || rep.totalCOD > 0) && rep.createdAt) {
+        const ts = new Date(rep.createdAt).getTime();
+        if (!isNaN(ts)) {
+          if (rep.driverId) legacyFallbackDriverIds.add(String(rep.driverId));
+          if (rep.driverName) legacyFallbackDriverNames.add(String(rep.driverName).trim().toLowerCase());
+          minLegacyTime = Math.min(minLegacyTime, ts);
+          maxLegacyTime = Math.max(maxLegacyTime, ts);
+        }
+      }
+    }
+
+    const fallbackPoolByDayKey = new Map<string, any[]>();
+    const alreadyLinkedOrderIds = new Set<string>(Array.from(orderById.keys()));
+
+    if (minLegacyTime !== Infinity && (legacyFallbackDriverIds.size > 0 || legacyFallbackDriverNames.size > 0)) {
+      try {
+        const fromIso = new Date(minLegacyTime - 36 * 3600 * 1000).toISOString();
+        const toIso = new Date(maxLegacyTime + 24 * 3600 * 1000).toISOString();
+        const candRes = await query(
+          `
+          SELECT * FROM orders
+          WHERE status = 'DELIVERED'
+            AND shift_report_id IS NULL
+            AND (
+              driver_id = ANY($1::text[])
+              OR LOWER(TRIM(driver_name)) = ANY($2::text[])
+            )
+            AND created_at >= $3::timestamptz
+            AND created_at <= $4::timestamptz
+          ORDER BY COALESCE(pod_timestamp, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint) ASC, created_at ASC
+        `,
+          [Array.from(legacyFallbackDriverIds), Array.from(legacyFallbackDriverNames), fromIso, toIso]
+        );
+
+        for (const row of candRes.rows) {
+          if (alreadyLinkedOrderIds.has(row.id)) continue;
+          const mappedOrd = mapOrderToFrontend(row);
+          const ordDateKey =
+            (row.pod_timestamp ? formatVNDateKey(Number(row.pod_timestamp)) : '') ||
+            formatVNDateKey(row.created_at);
+          if (!ordDateKey) continue;
+
+          // Khớp cho cả khóa theo driverId và khóa theo driverName trong trường hợp báo cáo cũ thiếu driver_id
+          const keysToIndex = new Set<string>();
+          if (row.driver_id) keysToIndex.add(`${String(row.driver_id).trim().toLowerCase()}__${ordDateKey}`);
+          if (row.driver_name) keysToIndex.add(`${String(row.driver_name).trim().toLowerCase()}__${ordDateKey}`);
+
+          keysToIndex.forEach((k) => {
+            const list = fallbackPoolByDayKey.get(k) || [];
+            if (!list.some((x) => x.id === mappedOrd.id)) list.push(mappedOrd);
+            fallbackPoolByDayKey.set(k, list);
+          });
+        }
+      } catch (err) {
+        console.warn('Fallback order matching warning:', err);
+      }
+    }
+
+    // 3. Duyệt từng nhóm (tài xế + ngày) từ sớm đến muộn: chuẩn hóa Tuyến 1, Tuyến 2, Tuyến 3 và gắn đơn vào từng Tuyến
+    dayGroups.forEach((groupReps) => {
+      const chrono = [...groupReps].sort((a, b) => {
+        const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+        const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+        return tA - tB;
+      });
+
+      const usedNums = new Set<number>();
+      let maxNum = 0;
+
+      // Chuẩn bị kho đơn dự phòng cùng ngày cho báo cáo cũ từ Google Sheets
+      const sample = chrono[0];
+      const dateKey = formatVNDateKey(sample.createdAt) || 'unknown-date';
+      const poolById = sample.driverId
+        ? fallbackPoolByDayKey.get(`${String(sample.driverId).trim().toLowerCase()}__${dateKey}`)
+        : undefined;
+      const poolByName = sample.driverName
+        ? fallbackPoolByDayKey.get(`${String(sample.driverName).trim().toLowerCase()}__${dateKey}`)
+        : undefined;
+      const dayUnclaimedOrders: any[] = [];
+      const seenPoolIds = new Set<string>();
+      for (const item of [...(poolById || []), ...(poolByName || [])]) {
+        if (!seenPoolIds.has(item.id) && !alreadyLinkedOrderIds.has(item.id)) {
+          seenPoolIds.add(item.id);
+          dayUnclaimedOrders.push(item);
+        }
+      }
+
+      const legacyBucketsInDay: Array<{ bucket: any; report: any }> = [];
+
+      for (const rep of chrono) {
+        const rawList =
+          Array.isArray(rep.routeBreakdown) && rep.routeBreakdown.length > 0
+            ? rep.routeBreakdown
+            : [
+                {
+                  routeName: String(rep.shiftName || '').replace(/^Nộp tuyến:\s*/i, '').trim(),
+                  cod: rep.totalCOD,
+                  cash: rep.totalCash,
+                  bank: rep.totalBank,
+                  count: rep.totalDelivered
+                }
+              ];
+
+        const normalizedRoutes = rawList.map((b: any) => {
+          const rawName = String(b?.routeName || '').trim();
+          let finalName = rawName;
+
+          if (isGenericRoute(rawName)) {
+            const next = maxNum + 1;
+            usedNums.add(next);
+            maxNum = next;
+            finalName = `Tuyến ${next}`;
+          } else {
+            const parsed = parseRouteNum(rawName);
+            if (parsed !== null) {
+              if (!usedNums.has(parsed)) {
+                usedNums.add(parsed);
+                maxNum = Math.max(maxNum, parsed);
+                finalName = `Tuyến ${parsed}`;
+              } else {
+                const next = maxNum + 1;
+                usedNums.add(next);
+                maxNum = next;
+                finalName = `Tuyến ${next}`;
+              }
+            } else {
+              maxNum += 1;
+            }
+          }
+
+          return {
+            ...b,
+            rawRouteName: rawName,
+            routeName: finalName,
+            cod: toNumber(b?.cod),
+            cash: b?.cash !== undefined ? toNumber(b.cash) : undefined,
+            bank: b?.bank !== undefined ? toNumber(b.bank) : undefined,
+            orderIds: Array.isArray(b?.orderIds) ? b.orderIds.map(String) : [],
+            orders: [] as any[]
+          };
+        });
+
+        rep.routeBreakdown = normalizedRoutes;
+
+        if (rep.orders.length > 0) {
+          // Báo cáo đã có danh sách đơn trực tiếp: phân bổ chính xác từng đơn vào từng Tuyến của báo cáo đó
+          const remaining = [...rep.orders];
+          const takeFromRemaining = (predicate: (o: any) => boolean) => {
+            const picked: any[] = [];
+            for (let i = remaining.length - 1; i >= 0; i--) {
+              if (predicate(remaining[i])) {
+                picked.unshift(remaining[i]);
+                remaining.splice(i, 1);
+              }
+            }
+            return picked;
+          };
+
+          if (normalizedRoutes.length === 1) {
+            normalizedRoutes[0].orders = [...remaining];
+            remaining.length = 0;
+          } else {
+            // Ưu tiên 1: khớp theo orderIds lưu sẵn trong từng tuyến
+            for (const b of normalizedRoutes) {
+              if (b.orderIds.length > 0) {
+                const idSet = new Set(b.orderIds);
+                b.orders.push(...takeFromRemaining((o) => idSet.has(String(o.id))));
+              }
+            }
+            // Ưu tiên 2: khớp theo tên tuyến chuẩn hóa hoặc tên tuyến gốc trên đơn
+            for (const b of normalizedRoutes) {
+              if (remaining.length === 0) break;
+              const targetNorm = b.routeName.toLowerCase();
+              const targetRaw = String(b.rawRouteName || '').toLowerCase();
+              b.orders.push(
+                ...takeFromRemaining((o) => {
+                  const rLow = String(o.routeId || '').trim().toLowerCase();
+                  if (!rLow) return false;
+                  return rLow === targetNorm || Boolean(targetRaw && !isGenericRoute(targetRaw) && rLow === targetRaw);
+                })
+              );
+            }
+            // Ưu tiên 3: khớp tập con theo tổng tiền COD cho các đơn chưa gán tên tuyến
+            for (let i = 0; i < normalizedRoutes.length; i++) {
+              const b = normalizedRoutes[i];
+              if (remaining.length === 0) break;
+              const currentCod = b.orders.reduce(
+                (s: number, o: any) => s + Number(o.codTransaction?.amount ?? o.codAmount ?? o.orderValue ?? 0),
+                0
+              );
+              const needed = Math.round(b.cod - currentCod);
+              if (needed > 0) {
+                if (i === normalizedRoutes.length - 1) {
+                  b.orders.push(...remaining.splice(0, remaining.length));
+                } else {
+                  const matched = findExactCodSubset(remaining, needed);
+                  if (matched) {
+                    const mSet = new Set(matched.map((x) => x.id));
+                    b.orders.push(...takeFromRemaining((o) => mSet.has(o.id)));
+                  }
+                }
+              }
+            }
+            if (remaining.length > 0) {
+              normalizedRoutes[normalizedRoutes.length - 1].orders.push(...remaining);
+            }
+          }
+        } else {
+          // Đưa vào danh sách chờ khớp từ kho đơn DELIVERED cùng ngày (dành cho báo cáo cũ đồng bộ từ Sheet)
+          for (const b of normalizedRoutes) {
+            legacyBucketsInDay.push({ bucket: b, report: rep });
+          }
+        }
+      }
+
+      // Khớp đơn DELIVERED cùng ngày cho các tuyến lịch sử chưa có order_ids
+      if (legacyBucketsInDay.length > 0 && dayUnclaimedOrders.length > 0) {
+        if (legacyBucketsInDay.length === 1) {
+          const singleBucket = legacyBucketsInDay[0].bucket;
+          const exact = findExactCodSubset(dayUnclaimedOrders, singleBucket.cod);
+          singleBucket.orders = exact || [...dayUnclaimedOrders];
+        } else {
+          const pool = [...dayUnclaimedOrders];
+          const removePicked = (picked: any[]) => {
+            const pSet = new Set(picked.map((x) => x.id));
+            for (let i = pool.length - 1; i >= 0; i--) {
+              if (pSet.has(pool[i].id)) pool.splice(i, 1);
+            }
+          };
+
+          for (let i = 0; i < legacyBucketsInDay.length; i++) {
+            const { bucket } = legacyBucketsInDay[i];
+            if (pool.length === 0) break;
+
+            // Thử khớp theo tên tuyến trên đơn nếu tổng COD khớp
+            const routeMatched = pool.filter(
+              (o) => String(o.routeId || '').trim().toLowerCase() === bucket.routeName.toLowerCase()
+            );
+            const routeSum = routeMatched.reduce(
+              (s, o) => s + Number(o.codTransaction?.amount ?? o.codAmount ?? o.orderValue ?? 0),
+              0
+            );
+            if (routeMatched.length > 0 && Math.abs(routeSum - bucket.cod) <= 1) {
+              bucket.orders = routeMatched;
+              removePicked(routeMatched);
+              continue;
+            }
+
+            const exact = findExactCodSubset(pool, bucket.cod);
+            if (exact && exact.length > 0) {
+              bucket.orders = exact;
+              removePicked(exact);
+              continue;
+            }
+
+            // Dự phòng theo thứ tự thời gian tới ngưỡng COD của tuyến
+            const approx: any[] = [];
+            let accCod = 0;
+            for (const cand of pool) {
+              const cVal = Number(cand.codTransaction?.amount ?? cand.codAmount ?? cand.orderValue ?? 0);
+              if (approx.length === 0 || accCod + cVal <= bucket.cod * 1.05) {
+                approx.push(cand);
+                accCod += cVal;
+              } else {
+                break;
+              }
+            }
+            if (approx.length > 0) {
+              bucket.orders = approx;
+              removePicked(approx);
+            }
+          }
+        }
+      }
+
+      // Cập nhật lại count, orderIds cho từng Tuyến và tổng hợp rep.orders
+      for (const rep of chrono) {
+        const allRepOrders: any[] = [];
+        const seenIds = new Set<string>();
+        for (const b of rep.routeBreakdown) {
+          b.count = Array.isArray(b.orders) && b.orders.length > 0 ? b.orders.length : Number(b.count) || 0;
+          if (Array.isArray(b.orders) && b.orders.length > 0) {
+            b.orderIds = b.orders.map((o: any) => o.id);
+            for (const ord of b.orders) {
+              if (!seenIds.has(ord.id)) {
+                seenIds.add(ord.id);
+                allRepOrders.push({ ...ord, routeId: ord.routeId && !isGenericRoute(ord.routeId) ? ord.routeId : b.routeName });
+              }
+            }
+          }
+        }
+        if (allRepOrders.length > 0) {
+          rep.orders = allRepOrders;
+        }
+      }
+    });
+
+    return mappedReports;
   },
 
   async getShiftReportsForDriver(driverId: string, username: string) {
@@ -1083,7 +1867,46 @@ export const shiftReportService = {
       `SELECT * FROM shift_reports WHERE driver_id = $1 OR LOWER(driver_username) = LOWER($2) ORDER BY created_at DESC LIMIT 100`,
       [driverId, username || '']
     );
-    return res.rows.map((r: any) => mapShiftReportRow(r));
+    const mapped = res.rows.map((r: any) => mapShiftReportRow(r));
+    const byDay = new Map<string, any[]>();
+    for (const rep of mapped) {
+      const dk = formatVNDateKey(rep.createdAt) || 'unknown';
+      const list = byDay.get(dk) || [];
+      list.push(rep);
+      byDay.set(dk, list);
+    }
+    byDay.forEach((group) => {
+      const chrono = [...group].sort(
+        (a, b) => (a.createdAt ? new Date(a.createdAt).getTime() : 0) - (b.createdAt ? new Date(b.createdAt).getTime() : 0)
+      );
+      const used = new Set<number>();
+      let maxNum = 0;
+      for (const rep of chrono) {
+        const rawList =
+          Array.isArray(rep.routeBreakdown) && rep.routeBreakdown.length > 0
+            ? rep.routeBreakdown
+            : [{ routeName: String(rep.shiftName || '').replace(/^Nộp tuyến:\s*/i, '').trim(), cod: rep.totalCOD }];
+        rep.routeBreakdown = rawList.map((b: any) => {
+          const raw = String(b?.routeName || '').trim();
+          const p = parseRouteNum(raw);
+          let finalName = raw;
+          if (isGenericRoute(raw) || (p !== null && used.has(p))) {
+            maxNum += 1;
+            used.add(maxNum);
+            finalName = `Tuyến ${maxNum}`;
+          } else if (p !== null) {
+            used.add(p);
+            maxNum = Math.max(maxNum, p);
+            finalName = `Tuyến ${p}`;
+          } else {
+            maxNum += 1;
+          }
+          return { ...b, routeName: finalName };
+        });
+        rep.shiftName = `Nộp tuyến: ${rep.routeBreakdown.map((b: any) => b.routeName).join(', ')}`;
+      }
+    });
+    return mapped;
   },
 
   async createShiftReport(data: {
@@ -1101,7 +1924,7 @@ export const shiftReportService = {
     feeImage?: string;
     shiftImages?: string[];
     orderIds?: string[];
-    routeBreakdown?: Array<{ routeName: string; cod: number; count?: number }>;
+    routeBreakdown?: Array<{ routeName: string; cod: number; count?: number; orderIds?: string[] }>;
   }) {
     const id = `SHIFT-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
     const requestedIds = Array.isArray(data.orderIds)
@@ -1109,14 +1932,72 @@ export const shiftReportService = {
       : [];
     const additionalFee = Math.max(0, Math.round(toNumber(data.additionalFee)));
 
-    // Mặc định (client cũ không gửi danh sách đơn): dùng số liệu client gửi
+    // Kiểm tra các tuyến tài xế này ĐÃ NỘP trong ngày hôm nay để tự động nối tiếp số Tuyến (Tuyến 1 -> Tuyến 2 -> Tuyến 3...)
+    const usedRouteNumbers = new Set<number>();
+    let startMaxNum = 0;
+    try {
+      const todayShiftsRes = await query(
+        `
+        SELECT shift_name, route_breakdown
+        FROM shift_reports
+        WHERE (
+          ($1::text != '' AND driver_id = $1::text)
+          OR ($2::text != '' AND LOWER(driver_username) = LOWER($2::text))
+          OR ($3::text != '' AND LOWER(TRIM(driver_name)) = LOWER(TRIM($3::text)))
+        )
+        AND created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh') AT TIME ZONE 'Asia/Ho_Chi_Minh')
+      `,
+        [data.driverId || '', data.driverUsername || '', data.driverName || '']
+      );
+      let existingCount = 0;
+      for (const sr of todayShiftsRes.rows) {
+        const bList =
+          Array.isArray(sr.route_breakdown) && sr.route_breakdown.length > 0
+            ? sr.route_breakdown
+            : [{ routeName: String(sr.shift_name || '').replace(/^Nộp tuyến:\s*/i, '').trim() }];
+        existingCount += bList.length;
+        for (const b of bList) {
+          const n = parseRouteNum(b?.routeName);
+          if (n !== null) {
+            usedRouteNumbers.add(n);
+            startMaxNum = Math.max(startMaxNum, n);
+          }
+        }
+      }
+      startMaxNum = Math.max(startMaxNum, existingCount);
+      for (let k = 1; k <= existingCount; k++) usedRouteNumbers.add(k);
+    } catch (e) {
+      console.warn('Could not query today shift reports for route numbering:', e);
+    }
+
+    const clientRouteNames = Array.isArray(data.routeBreakdown)
+      ? data.routeBreakdown.map((b) => String(b?.routeName || '').trim()).filter(Boolean)
+      : [];
+
+    // Mặc định (client cũ không gửi danh sách đơn): dùng số liệu client gửi nhưng vẫn chuẩn hóa tên Tuyến
     let totals = {
       totalDelivered: Number(data.totalDelivered) || 0,
       totalOrderValue: toNumber(data.totalOrderValue),
       totalCOD: toNumber(data.totalCOD),
       totalCash: data.totalCash !== undefined ? toNumber(data.totalCash) : toNumber(data.totalCOD),
       totalBank: data.totalBank !== undefined ? toNumber(data.totalBank) : 0,
-      routeBreakdown: Array.isArray(data.routeBreakdown) ? (data.routeBreakdown as any[]) : []
+      routeBreakdown: Array.isArray(data.routeBreakdown)
+        ? data.routeBreakdown.map((b) => {
+            const raw = String(b?.routeName || '').trim();
+            const p = parseRouteNum(raw);
+            let finalName = raw;
+            if (isGenericRoute(raw) || (p !== null && usedRouteNumbers.has(p))) {
+              startMaxNum += 1;
+              usedRouteNumbers.add(startMaxNum);
+              finalName = `Tuyến ${startMaxNum}`;
+            } else if (p !== null) {
+              usedRouteNumbers.add(p);
+              startMaxNum = Math.max(startMaxNum, p);
+              finalName = `Tuyến ${p}`;
+            }
+            return { ...b, routeName: finalName };
+          })
+        : []
     };
     let settledIds: string[] = [];
     let skippedIds: string[] = [];
@@ -1129,7 +2010,7 @@ export const shiftReportService = {
            AND status = 'DELIVERED'
            AND COALESCE(is_settled, FALSE) = FALSE
            AND ($3::text IS NULL OR driver_id = $3::text)
-         RETURNING id, route_id, cod_amount, total_amount, payment_method`,
+         RETURNING id, route_id, cod_amount, total_amount, payment_method, created_at`,
         [id, requestedIds, data.driverId || null]
       );
 
@@ -1141,10 +2022,34 @@ export const shiftReportService = {
         throw conflict;
       }
 
-      settledIds = claimed.rows.map((r: any) => r.id);
+      const orderedClaimedRows = [...claimed.rows].sort((a: any, b: any) => {
+        const tA = a.created_at ? new Date(a.created_at).getTime() : 0;
+        const tB = b.created_at ? new Date(b.created_at).getTime() : 0;
+        return tA - tB;
+      });
+
+      settledIds = orderedClaimedRows.map((r: any) => r.id);
       skippedIds = requestedIds.filter((x) => !settledIds.includes(x));
-      totals = summarizeSettledOrders(claimed.rows);
+      totals = summarizeSettledOrders(orderedClaimedRows, {
+        usedRouteNumbers,
+        startMaxNum,
+        clientRouteNames
+      });
+
+      // Đồng bộ tên Tuyến chuẩn hóa ngược lại vào bảng orders để Bảng Tổng quan & Chốt ca khớp 100%
+      for (const b of totals.routeBreakdown) {
+        if (Array.isArray(b.orderIds) && b.orderIds.length > 0 && b.routeName) {
+          await query(`UPDATE orders SET route_id = $1 WHERE id = ANY($2::text[])`, [b.routeName, b.orderIds]).catch(
+            () => {}
+          );
+        }
+      }
     }
+
+    const finalShiftName =
+      totals.routeBreakdown.length > 0
+        ? `Nộp tuyến: ${totals.routeBreakdown.map((b: any) => b.routeName).join(', ')}`
+        : data.shiftName;
 
     const storedFeeImage = data.feeImage ? saveBase64ImageIfPresent(data.feeImage, 'fee') : '';
     const storedShiftImages = Array.isArray(data.shiftImages)
@@ -1168,7 +2073,7 @@ export const shiftReportService = {
           data.driverId || null,
           data.driverName,
           data.driverUsername,
-          data.shiftName,
+          finalShiftName,
           totals.totalDelivered,
           totals.totalOrderValue,
           totals.totalCOD,
@@ -1195,10 +2100,41 @@ export const shiftReportService = {
 
     const report = mapShiftReportRow(res.rows[0]);
 
+    // Ngay sau khi chốt ca các tuyến này: mọi đơn CHƯA CHỐT CA còn lại trong hôm nay của tài xế đang mang tên tuyến vừa chốt (hoặc trống tuyến) sẽ tự động đẩy sang Tuyến đang chạy mới (không bao giờ còn đơn sau nằm ở tuyến đã chốt)
+    if (data.driverId && totals.routeBreakdown.length > 0) {
+      try {
+        const justLockedLower = totals.routeBreakdown
+          .map((b: any) => String(b?.routeName || '').trim().toLowerCase())
+          .filter(Boolean);
+        const nextRunningRoute = await resolveActiveDriverRouteToday(data.driverId, data.driverName);
+        if (justLockedLower.length > 0 && nextRunningRoute) {
+          await query(
+            `
+            UPDATE orders
+            SET route_id = $2, updated_at = NOW()
+            WHERE driver_id = $1
+              AND COALESCE(is_settled, FALSE) = FALSE
+              AND status != 'CANCELED'
+              AND created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh') AT TIME ZONE 'Asia/Ho_Chi_Minh')
+              AND (
+                route_id IS NULL
+                OR TRIM(route_id) = ''
+                OR LOWER(TRIM(route_id)) = ANY($3::text[])
+              )
+          `,
+            [data.driverId, nextRunningRoute, justLockedLower]
+          );
+        }
+      } catch (rollErr) {
+        console.warn('Auto roll-forward unsettled orders after shift report warning:', rollErr);
+      }
+    }
+
     // Dual-sync to Google Sheet (số liệu đã tính lại trên máy chủ)
     syncToGoogleSheetAsync('saveShiftReport', {
       ...data,
       ...totals,
+      shiftName: finalShiftName,
       additionalFee,
       orderIds: report.orderIds,
       feeImage: data.feeImage,

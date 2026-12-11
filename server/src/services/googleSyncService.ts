@@ -237,15 +237,18 @@ export async function syncFromGoogleSheetToPostgres(mode: 'FULL' | 'RECENT' = 'R
               .map((x) => x.trim())
               .filter(Boolean)
           : [];
+        const orderIds = Array.isArray(s.orderIds)
+          ? s.orderIds.map((x: any) => String(x).trim()).filter(Boolean)
+          : [];
         const totalCod = Number(s.totalCOD) || 0;
         const resolved = resolveDriver(s.driverId, s.driverName);
         const r = await query(
           `INSERT INTO shift_reports (
              id, driver_id, driver_name, driver_username, shift_name,
              total_delivered, total_order_value, total_cod, total_cash, total_bank,
-             additional_fee, fee_note, fee_image, shift_images, route_breakdown,
+             additional_fee, fee_note, fee_image, shift_images, order_ids, route_breakdown,
              status, confirmed_at, created_at
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,0,$10,$11,$12,$13,$14,$15,$16,$17)
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,0,$10,$11,$12,$13,$14,$15,$16,$17,$18)
            ON CONFLICT (id) DO NOTHING`,
           [
             sid,
@@ -261,6 +264,7 @@ export async function syncFromGoogleSheetToPostgres(mode: 'FULL' | 'RECENT' = 'R
             String(s.feeNote ?? ''),
             String(s.feeImage ?? ''),
             JSON.stringify(imgs),
+            JSON.stringify(orderIds),
             JSON.stringify(Array.isArray(s.routeBreakdown) ? s.routeBreakdown : []),
             isConf ? 'CONFIRMED' : 'PENDING',
             isConf ? createdIso : null,

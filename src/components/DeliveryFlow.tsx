@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   Order,
   OrderStatus,
@@ -9,12 +9,17 @@ import {
   parseFlexibleDate,
   isPlaceholderCoord,
   normalizeVNPhone,
-  getSmartMapSearchQuery
+  getSmartMapSearchQuery,
+  hasAssignedDriver,
+  computeDriverActiveRouteToday,
+  setDriverPreferredRouteNumToday,
+  parseRouteNumber,
+  isGenericRoutePlaceholder
 } from '../types';
 import { calculateDistance, getCurrentLocation } from '../services/geoService';
 import { sendDriverLocation, removeDriverLocation } from '../services/trackingService';
-import { updateOrder, claimOrderByDriver } from '../services/mockDb';
-import { getCurrentUser } from '../services/authService';
+import { updateOrder, claimOrderByDriver, updateOrderRoute } from '../services/mockDb';
+import { getCurrentUser, getShiftReports } from '../services/authService';
 import CameraCapture from './CameraCapture';
 import MapTracker from './MapTracker';
 
@@ -40,6 +45,8 @@ const getDirectDriveUrl = (url: string | undefined | null) => {
 
 interface DeliveryFlowProps {
   order: Order;
+  allOrders?: Order[];
+  shiftReports?: any[];
   onOrderUpdate: (order: Order) => void;
   onBack: () => void;
   onDelete: (orderId: string) => void;
@@ -68,7 +75,14 @@ const ISSUE_PRESETS = [
   'Khách từ chối nhận hàng'
 ];
 
-const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBack, onDelete }) => {
+const DeliveryFlow: React.FC<DeliveryFlowProps> = ({
+  order,
+  allOrders,
+  shiftReports: propShiftReports,
+  onOrderUpdate,
+  onBack,
+  onDelete
+}) => {
   const currentUser = getCurrentUser();
   const isManager = currentUser?.role === UserRole.MANAGER;
 
@@ -80,6 +94,160 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
   const [isProcessing, setIsProcessing] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [hasLocationPermission, setHasLocationPermission] = useState<boolean | null>(null);
+
+  // State chọn Tuyến giao hàng trực tiếp trong đơn
+  const [localShiftReports, setLocalShiftReports] = useState<any[]>(propShiftReports || []);
+  const [extraRouteMaxNum, setExtraRouteMaxNum] = useState<number>(0);
+  const [selectedRoute, setSelectedRoute] = useState<string>('');
+  const [isSavingRoute, setIsSavingRoute] = useState<boolean>(false);
+  const [routeNotice, setRouteNotice] = useState<string>('');
+  const routeSelectorRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (Array.isArray(propShiftReports) && propShiftReports.length > 0) {
+      setLocalShiftReports(propShiftReports);
+    } else {
+      getShiftReports()
+        .then((list) => {
+          if (Array.isArray(list)) setLocalShiftReports(list);
+        })
+        .catch(() => {});
+    }
+  }, [propShiftReports]);
+
+  const orderIsAssigned = hasAssignedDriver(order);
+  const routeDriverId = orderIsAssigned ? order.driverId || currentUser?.id : currentUser?.id;
+  const routeDriverName = orderIsAssigned ? order.driverName || currentUser?.fullName : currentUser?.fullName;
+  const routeDriverUsername = !orderIsAssigned || order.driverId === currentUser?.id ? currentUser?.username : undefined;
+
+  const routeState = useMemo(() => {
+    return computeDriverActiveRouteToday({
+      driverId: routeDriverId,
+      driverName: routeDriverName,
+      driverUsername: routeDriverUsername,
+      orders: allOrders && allOrders.length > 0 ? allOrders : [order],
+      shiftReports: localShiftReports,
+      ignoreLocalOverride: Boolean(isManager && orderIsAssigned && order.driverId !== currentUser?.id)
+    });
+  }, [routeDriverId, routeDriverName, routeDriverUsername, allOrders, order, localShiftReports, isManager, orderIsAssigned, currentUser?.id]);
+
+  // Tuyến hiệu lực của đơn: nếu chưa chọn hoặc tuyến cũ trên đơn đã bị chốt ca ( trong khi đơn này chưa chốt ) -> tự động lấy Tuyến đang chạy
+  const effectiveOrderRoute = useMemo(() => {
+    const raw = String(order.routeId || '').trim();
+    if (order.isSettled) {
+      return raw || 'Đã chốt ca';
+    }
+    if (raw && !isGenericRoutePlaceholder(raw) && !routeState.isRouteLocked(raw)) {
+      const n = parseRouteNumber(raw);
+      return n !== null ? `Tuyến ${n}` : raw;
+    }
+    return routeState.currentRouteName;
+  }, [order.routeId, order.isSettled, routeState]);
+
+  useEffect(() => {
+    setSelectedRoute(effectiveOrderRoute);
+  }, [order.id, effectiveOrderRoute]);
+
+  // Nếu đơn ĐÃ thuộc về tài xế này nhưng trước đó quên chọn tuyến (hoặc tuyến cũ vừa bị chốt ca) -> tự động gắn vào Tuyến đang chạy ngay lập tức
+  useEffect(() => {
+    if (order.isSettled || order.status === OrderStatus.CANCELED) return;
+    if (!orderIsAssigned) return;
+    if (!isManager && currentUser?.id && order.driverId !== currentUser.id) return;
+
+    const raw = String(order.routeId || '').trim();
+    const needsAutoAttach =
+      !raw || isGenericRoutePlaceholder(raw) || routeState.isRouteLocked(raw);
+
+    if (needsAutoAttach && effectiveOrderRoute && raw !== effectiveOrderRoute) {
+      updateOrderRoute(order.id, effectiveOrderRoute)
+        .then((saved) => {
+          onOrderUpdate(saved);
+        })
+        .catch(() => {});
+    }
+  }, [
+    order.id,
+    order.routeId,
+    order.isSettled,
+    order.status,
+    order.driverId,
+    orderIsAssigned,
+    isManager,
+    currentUser?.id,
+    effectiveOrderRoute,
+    routeState
+  ]);
+
+  const selectableRouteOptions = useMemo(() => {
+    const base = [...routeState.selectableRouteNames];
+    let maxShown = 0;
+    base.forEach((r) => {
+      const n = parseRouteNumber(r);
+      if (n !== null && n > maxShown) maxShown = n;
+    });
+    const selNum = parseRouteNumber(selectedRoute);
+    const targetUpper = Math.max(maxShown, extraRouteMaxNum, selNum || 0);
+    for (let n = 1; n <= targetUpper; n++) {
+      const label = `Tuyến ${n}`;
+      if (!routeState.isRouteLocked(label) && !base.includes(label)) {
+        base.push(label);
+      }
+    }
+    if (
+      selectedRoute &&
+      !isGenericRoutePlaceholder(selectedRoute) &&
+      !routeState.isRouteLocked(selectedRoute) &&
+      !base.includes(selectedRoute)
+    ) {
+      base.push(selectedRoute);
+    }
+    return base;
+  }, [routeState, extraRouteMaxNum, selectedRoute]);
+
+  const nextPlusRouteNum = useMemo(() => {
+    let m = routeState.closedFloor;
+    selectableRouteOptions.forEach((r) => {
+      const n = parseRouteNumber(r);
+      if (n !== null && n > m) m = n;
+    });
+    let candidate = m + 1;
+    while (routeState.isRouteLocked(`Tuyến ${candidate}`)) {
+      candidate += 1;
+    }
+    return candidate;
+  }, [routeState, selectableRouteOptions]);
+
+  const handleChooseRoute = async (targetRoute: string) => {
+    if (order.isSettled) return;
+    if (routeState.isRouteLocked(targetRoute)) {
+      setRouteNotice(`${targetRoute} đã nộp chốt ca nên đã khóa, không thể gắn đơn vào tuyến này.`);
+      return;
+    }
+
+    setSelectedRoute(targetRoute);
+    const chosenNum = parseRouteNumber(targetRoute);
+    if (chosenNum !== null && currentUser?.role === UserRole.DRIVER && routeDriverId) {
+      setDriverPreferredRouteNumToday(routeDriverId, chosenNum);
+    }
+
+    // Nếu đơn đã được nhận rồi thì lưu đổi Tuyến ngay lên máy chủ; nếu đơn chưa nhận thì sẽ gắn ngay khi bấm "Nhận đơn hàng này"
+    if (orderIsAssigned) {
+      setIsSavingRoute(true);
+      setRouteNotice('');
+      try {
+        const saved = await updateOrderRoute(order.id, targetRoute);
+        onOrderUpdate(saved);
+        setRouteNotice(`Đã gắn đơn vào ${saved.routeId || targetRoute}`);
+        setTimeout(() => setRouteNotice(''), 2500);
+      } catch (err: any) {
+        setRouteNotice(err?.message || 'Không thể đổi tuyến cho đơn hàng.');
+      } finally {
+        setIsSavingRoute(false);
+      }
+    } else {
+      setRouteNotice(`Khi bấm Nhận đơn sẽ gắn vào ${targetRoute}`);
+    }
+  };
 
   // Modal báo sự cố / giao thất bại
   const [showIssueModal, setShowIssueModal] = useState(false);
@@ -215,10 +383,12 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
   const handleClaimOrder = async () => {
     setIsProcessing(true);
     try {
+      const targetRoute = selectedRoute || effectiveOrderRoute;
       const claimed = await claimOrderByDriver(
         order.id,
         currentUser?.id || 'driver-1',
-        currentUser?.fullName || 'Tài xế'
+        currentUser?.fullName || 'Tài xế',
+        targetRoute
       );
       onOrderUpdate(claimed);
     } catch (error: any) {
@@ -248,6 +418,7 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
         ...order,
         driverId: order.driverId || currentUser?.id,
         driverName: order.driverName || currentUser?.fullName,
+        routeId: order.isSettled ? order.routeId : selectedRoute || effectiveOrderRoute,
         status: OrderStatus.DELIVERING,
         driverLocation: loc
       };
@@ -289,7 +460,11 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
         }
       }
 
-      const updatedOrder = { ...order, status: OrderStatus.ARRIVED };
+      const updatedOrder = {
+        ...order,
+        routeId: order.isSettled ? order.routeId : selectedRoute || effectiveOrderRoute,
+        status: OrderStatus.ARRIVED
+      };
       onOrderUpdate(updatedOrder);
       updateOrder(updatedOrder).catch((err) => console.error('Lỗi đồng bộ đã đến:', err));
     } catch {
@@ -383,6 +558,7 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
 
     const updatedOrder: Order = {
       ...order,
+      routeId: order.isSettled ? order.routeId : selectedRoute || effectiveOrderRoute,
       status: OrderStatus.DELIVERED,
       codAmount: collected,
       paymentMethod,
@@ -633,10 +809,28 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
             >
               {statusLabels[order.status]}
             </span>
-            {order.routeId && (
-              <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700 border border-indigo-100">
-                {order.routeId}
+            {order.isSettled ? (
+              <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 inline-flex items-center gap-1">
+                <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.2} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                </svg>
+                {effectiveOrderRoute} • Đã chốt
               </span>
+            ) : order.status !== OrderStatus.CANCELED ? (
+              <button
+                type="button"
+                onClick={() => routeSelectorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                className="px-2.5 py-1 rounded-full text-xs font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 inline-flex items-center gap-1 transition-colors"
+              >
+                {selectedRoute || effectiveOrderRoute}
+                <span className="text-[10px] font-semibold text-indigo-500">• Đổi tuyến</span>
+              </button>
+            ) : (
+              order.routeId && (
+                <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700 border border-indigo-100">
+                  {order.routeId}
+                </span>
+              )
             )}
           </div>
           <span className="text-gray-400 text-xs">
@@ -862,8 +1056,87 @@ const DeliveryFlow: React.FC<DeliveryFlowProps> = ({ order, onOrderUpdate, onBac
         })()}
 
         {/* Status Actions */}
-        <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 space-y-4">
+        <div ref={routeSelectorRef} className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 space-y-4">
           <h3 className="text-gray-400 text-xs uppercase font-bold">Quy trình giao hàng</h3>
+
+          {/* Mục Chọn Tuyến giao hàng (tự gắn vào Tuyến đang chạy nếu quên; khóa cứng các Tuyến đã chốt ca) */}
+          {order.isSettled ? (
+            <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-800">
+                <svg className="w-4 h-4 text-emerald-600 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                </svg>
+                <span>
+                  Đã nộp chốt ca ở <b>{effectiveOrderRoute}</b> (đã khóa tuyến)
+                </span>
+              </div>
+            </div>
+          ) : order.status !== OrderStatus.CANCELED ? (
+            <div className="bg-slate-50 border border-slate-200/90 rounded-xl p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-700">Chọn tuyến giao hàng</span>
+                <span className="text-[11px] font-semibold text-blue-600">
+                  Đang chạy: {routeState.currentRouteName}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {routeState.lockedRouteNames.map((lockedName) => (
+                  <span
+                    key={lockedName}
+                    title="Tuyến này đã nộp chốt ca nên đã khóa, không thể gắn thêm đơn"
+                    className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-100 text-slate-400 border border-slate-200 inline-flex items-center gap-1 cursor-not-allowed select-none"
+                  >
+                    <svg className="w-3 h-3 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                    </svg>
+                    {lockedName} (Đã chốt)
+                  </span>
+                ))}
+
+                {selectableRouteOptions.map((rName) => {
+                  const activeSelection = (selectedRoute || effectiveOrderRoute).toLowerCase() === rName.toLowerCase();
+                  const isRunningDefault = rName.toLowerCase() === routeState.currentRouteName.toLowerCase();
+                  return (
+                    <button
+                      key={rName}
+                      type="button"
+                      disabled={isSavingRoute || isProcessing}
+                      onClick={() => handleChooseRoute(rName)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-all active:scale-95 ${
+                        activeSelection
+                          ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                          : 'bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:bg-blue-50/50'
+                      }`}
+                    >
+                      {rName}
+                      {isRunningDefault ? ' • Đang chạy' : ''}
+                    </button>
+                  );
+                })}
+
+                <button
+                  type="button"
+                  disabled={isSavingRoute || isProcessing}
+                  onClick={() => {
+                    const nextNum = nextPlusRouteNum;
+                    setExtraRouteMaxNum(nextNum);
+                    handleChooseRoute(`Tuyến ${nextNum}`);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 transition-colors active:scale-95"
+                >
+                  + Tuyến {nextPlusRouteNum}
+                </button>
+              </div>
+
+              <p className={`text-[11px] leading-snug ${routeNotice ? 'text-emerald-700 font-semibold' : 'text-slate-500'}`}>
+                {isSavingRoute
+                  ? 'Đang lưu tuyến...'
+                  : routeNotice ||
+                    `Nếu quên chọn, đơn tự động gắn vào ${routeState.currentRouteName} cho đến khi nộp chốt ca tuyến đó.`}
+              </p>
+            </div>
+          ) : null}
 
           {!order.driverId ||
           order.driverId === 'unknown' ||

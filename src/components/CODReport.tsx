@@ -1,5 +1,19 @@
-import React, { useState, useEffect } from 'react';
-import { Order, OrderStatus, isTodayDate, getOrderBusinessDate, getOrderActualCOD, summarizeCollections, getShiftReportNetCash, isShiftReportConfirmed } from '../types';
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  Order,
+  OrderStatus,
+  isTodayDate,
+  getOrderBusinessDate,
+  getOrderActualCOD,
+  summarizeCollections,
+  getShiftReportNetCash,
+  isShiftReportConfirmed,
+  parseRouteNumber,
+  isGenericRoutePlaceholder,
+  compareRouteNames,
+  setDriverPreferredRouteNumToday,
+  formatPaymentMethod
+} from '../types';
 import { getCurrentUser, submitShiftReport, getShiftReports } from '../services/authService';
 import CameraCapture from './CameraCapture';
 
@@ -37,6 +51,7 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
   const [showFeeCamera, setShowFeeCamera] = useState(false);
   const [feeImage, setFeeImage] = useState<string>('');
   const [myTodayReports, setMyTodayReports] = useState<any[]>([]);
+  const [expandedRoutes, setExpandedRoutes] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     try {
@@ -65,6 +80,35 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
     loadMyReports();
   }, []);
 
+  // Tập các Tuyến mà tài xế ĐÃ NỘP CHỐT CA trong hôm nay -> KHÓA, không cho nộp trùng hay gắn lại tên tuyến đã chốt
+  const { lockedRouteNumsSet, closedRouteFloor } = useMemo(() => {
+    const nums = new Set<number>();
+    let floor = 0;
+    let totalRoutes = 0;
+    let hasGeneric = false;
+    for (const r of myTodayReports) {
+      const bList =
+        Array.isArray(r?.routeBreakdown) && r.routeBreakdown.length > 0
+          ? r.routeBreakdown
+          : [{ routeName: String(r?.shiftName || '').replace(/^Nộp tuyến:\s*/i, '').trim() }];
+      for (const b of bList) {
+        totalRoutes += 1;
+        const n = parseRouteNumber(b?.routeName);
+        if (n !== null) {
+          nums.add(n);
+          floor = Math.max(floor, n);
+        } else if (isGenericRoutePlaceholder(b?.routeName)) {
+          hasGeneric = true;
+        }
+      }
+    }
+    if (hasGeneric && totalRoutes > floor) {
+      for (let k = 1; k <= totalRoutes; k++) nums.add(k);
+      floor = Math.max(floor, totalRoutes);
+    }
+    return { lockedRouteNumsSet: nums, closedRouteFloor: floor };
+  }, [myTodayReports]);
+
   // Chỉ lấy đơn hoàn tất trong ngày hôm nay (tự động reset mỗi ngày mới, không cộng dồn đơn lịch sử cũ)
   const currentOrders = orders.filter((o) => {
     if (o.status !== OrderStatus.DELIVERED) return false;
@@ -90,9 +134,55 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
     (o) => !o.isSettled && !submittedOrderIds.includes(o.id)
   );
 
-  const totalDelivered = unsubmittedOrders.length;
+  // Tuyến mở tiếp theo chưa bị khóa chốt ca
+  const defaultNextRouteName = useMemo(() => {
+    let candidate = closedRouteFloor + 1;
+    while (lockedRouteNumsSet.has(candidate)) candidate += 1;
+    return `Tuyến ${candidate}`;
+  }, [closedRouteFloor, lockedRouteNumsSet]);
+
+  const getNormalizedOrderRoute = (o: Order): string => {
+    const raw = (o.routeId || '').trim();
+    if (isGenericRoutePlaceholder(raw)) return defaultNextRouteName;
+    const num = parseRouteNumber(raw);
+    if (num !== null) {
+      return lockedRouteNumsSet.has(num) ? defaultNextRouteName : `Tuyến ${num}`;
+    }
+    return raw;
+  };
+
+  const distinctUnsubmittedRoutes = useMemo(
+    () => Array.from(new Set(unsubmittedOrders.map(getNormalizedOrderRoute))).sort(compareRouteNames),
+    [unsubmittedOrders, defaultNextRouteName, lockedRouteNumsSet]
+  );
+
+  const getOrdersForRoute = (routeName: string): Order[] => {
+    const nameLower = routeName.trim().toLowerCase();
+    if (!nameLower) return [];
+    if (routeHandovers.length === 1 && distinctUnsubmittedRoutes.length <= 1) {
+      return unsubmittedOrders;
+    }
+    return unsubmittedOrders.filter((o) => getNormalizedOrderRoute(o).toLowerCase() === nameLower);
+  };
+
+  // Chỉ tính tiền và nộp đúng các đơn thuộc các Tuyến đang được chọn trong danh sách Nộp Kế Toán (để khi tài xế tách Tuyến 1 và Tuyến 2 có thể chốt riêng Tuyến 1 trước)
+  const selectedOrdersForHandover = useMemo(() => {
+    if (distinctUnsubmittedRoutes.length <= 1 && routeHandovers.length === 1) {
+      return unsubmittedOrders;
+    }
+    const chosenSet = new Set(routeHandovers.map((r) => r.name.trim().toLowerCase()).filter(Boolean));
+    const matched = unsubmittedOrders.filter((o) => chosenSet.has(getNormalizedOrderRoute(o).toLowerCase()));
+    return matched.length > 0 ? matched : unsubmittedOrders;
+  }, [unsubmittedOrders, distinctUnsubmittedRoutes, routeHandovers, defaultNextRouteName, lockedRouteNumsSet]);
+
+  const excludedRoutesWithOrders = useMemo(() => {
+    const chosenSet = new Set(routeHandovers.map((r) => r.name.trim().toLowerCase()).filter(Boolean));
+    return distinctUnsubmittedRoutes.filter((rName) => !chosenSet.has(rName.toLowerCase()));
+  }, [distinctUnsubmittedRoutes, routeHandovers]);
+
+  const totalDelivered = selectedOrdersForHandover.length;
   const totalOrderValue = currentOrders.reduce((sum, o) => sum + (Number(o.orderValue) || 0), 0);
-  const unsubmittedSummary = summarizeCollections(unsubmittedOrders);
+  const unsubmittedSummary = summarizeCollections(selectedOrdersForHandover);
   const unsubmittedOrderValue = unsubmittedSummary.orderValue;
   // Thu hộ = tổng tiền khách trả; Tiền mặt = phần tài xế đang cầm phải nộp; CK/QR = đã vào tài khoản công ty
   const totalCOD = unsubmittedSummary.total;
@@ -100,36 +190,54 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
   const totalBankCOD = unsubmittedSummary.bank;
 
   useEffect(() => {
-    const activeRoutes = Array.from(
-      new Set(unsubmittedOrders.map((o) => (o.routeId || '').trim()).filter(Boolean))
-    );
-    if (activeRoutes.length > 0) {
-      setRouteHandovers((prev) => {
-        if (
-          prev.length === 1 &&
-          !prev[0].image &&
-          (prev[0].name === 'Tuyến 1' || prev[0].name === 'Tuyến mới' || prev[0].name === '')
-        ) {
-          return activeRoutes.map((rName, idx) => ({
-            id: `${Date.now()}-${idx}`,
-            name: rName,
-            image: ''
-          }));
-        }
-        return prev;
+    const activeRoutes = distinctUnsubmittedRoutes;
+
+    setRouteHandovers((prev) => {
+      const hasSingleDefaultWithoutImage =
+        prev.length === 1 &&
+        !prev[0].image &&
+        (isGenericRoutePlaceholder(prev[0].name) ||
+          (parseRouteNumber(prev[0].name) !== null && lockedRouteNumsSet.has(parseRouteNumber(prev[0].name) || 0)) ||
+          prev[0].name === 'Tuyến 1');
+
+      if (activeRoutes.length > 0 && hasSingleDefaultWithoutImage) {
+        return activeRoutes.map((rName, idx) => ({
+          id: `${Date.now()}-${idx}`,
+          name: rName,
+          image: ''
+        }));
+      }
+
+      if (activeRoutes.length === 0 && hasSingleDefaultWithoutImage && prev[0].name !== defaultNextRouteName) {
+        return [{ ...prev[0], name: defaultNextRouteName }];
+      }
+
+      // Khử mọi dòng "Tuyến mới" hoặc tuyến đã khóa còn lưu trong localStorage
+      let maxSeen = closedRouteFloor;
+      prev.forEach((item) => {
+        const n = parseRouteNumber(item.name);
+        if (n !== null && n > maxSeen) maxSeen = n;
       });
-    }
-  }, [unsubmittedOrders.length]);
+      let changed = false;
+      const cleaned = prev.map((item) => {
+        const p = parseRouteNumber(item.name);
+        if (isGenericRoutePlaceholder(item.name) || (p !== null && lockedRouteNumsSet.has(p) && !item.image)) {
+          changed = true;
+          maxSeen += 1;
+          while (lockedRouteNumsSet.has(maxSeen)) maxSeen += 1;
+          return { ...item, name: `Tuyến ${maxSeen}` };
+        }
+        return item;
+      });
+      return changed ? cleaned : prev;
+    });
+  }, [distinctUnsubmittedRoutes.join('|'), closedRouteFloor, defaultNextRouteName]);
 
   const getRouteCOD = (routeName: string) => {
-    const nameLower = routeName.trim().toLowerCase();
-    if (!nameLower) return 0;
-    return unsubmittedOrders
-      .filter((o) => (o.routeId || '').trim().toLowerCase() === nameLower)
-      .reduce((sum, o) => {
-        const cod = getOrderActualCOD(o);
-        return sum + (cod !== null ? cod : Number(o.orderValue) || 0);
-      }, 0);
+    return getOrdersForRoute(routeName).reduce((sum, o) => {
+      const cod = getOrderActualCOD(o);
+      return sum + (cod !== null ? cod : Number(o.orderValue) || 0);
+    }, 0);
   };
 
   const compressImage = (base64Str: string): Promise<string> => {
@@ -236,22 +344,50 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
     setSubmitMessage(null);
 
     const validImages = routeHandovers.filter((r) => r.image).map((r) => r.image);
-    const routeNamesSubmitted = routeHandovers.map((r) => r.name).join(', ');
-    const orderIdsToSettle = unsubmittedOrders.map((o) => o.id);
+    const normalizedHandoverNames = (() => {
+      let runningMax = closedRouteFloor;
+      const used = new Set<number>(lockedRouteNumsSet);
+      return routeHandovers.map((r) => {
+        const raw = (r.name || '').trim();
+        const p = parseRouteNumber(raw);
+        if (isGenericRoutePlaceholder(raw) || (p !== null && used.has(p))) {
+          runningMax += 1;
+          while (used.has(runningMax)) runningMax += 1;
+          used.add(runningMax);
+          return `Tuyến ${runningMax}`;
+        }
+        if (p !== null) {
+          used.add(p);
+          runningMax = Math.max(runningMax, p);
+          return `Tuyến ${p}`;
+        }
+        runningMax += 1;
+        return raw;
+      });
+    })();
+    const routeNamesSubmitted = normalizedHandoverNames.join(', ');
+    const orderIdsToSettle = selectedOrdersForHandover.map((o) => o.id);
 
     const routeBreakdown =
       routeHandovers.length === 1
         ? [
             {
-              routeName: routeHandovers[0].name || 'Tuyến 1',
-              cod: totalCOD
+              routeName: normalizedHandoverNames[0] || defaultNextRouteName,
+              cod: totalCOD,
+              count: selectedOrdersForHandover.length,
+              orderIds: orderIdsToSettle
             }
           ]
         : (() => {
-            const rawList = routeHandovers.map((r) => ({
-              routeName: r.name,
-              cod: getRouteCOD(r.name)
-            }));
+            const rawList = routeHandovers.map((r, idx) => {
+              const matchedOrders = getOrdersForRoute(r.name);
+              return {
+                routeName: normalizedHandoverNames[idx],
+                cod: getRouteCOD(r.name),
+                count: matchedOrders.length,
+                orderIds: matchedOrders.map((o) => o.id)
+              };
+            });
             const matchedSum = rawList.reduce((s, item) => s + item.cod, 0);
             const remainder = Math.max(0, totalCOD - matchedSum);
             const zeroItems = rawList.filter((item) => item.cod === 0);
@@ -275,7 +411,7 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
       driverId: currentUser.id,
       driverName: currentUser.fullName,
       driverUsername: currentUser.username,
-      shiftName: `Nộp tuyến: ${routeNamesSubmitted || 'Chưa đặt tên tuyến'}`,
+      shiftName: `Nộp tuyến: ${routeNamesSubmitted || defaultNextRouteName}`,
       totalDelivered,
       totalOrderValue: unsubmittedOrderValue,
       totalCOD,
@@ -305,6 +441,14 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
         })
       );
 
+      let maxJustSubmitted = closedRouteFloor;
+      normalizedHandoverNames.forEach((nStr) => {
+        const n = parseRouteNumber(nStr);
+        if (n !== null && n > maxJustSubmitted) maxJustSubmitted = n;
+      });
+      const nextAfterSubmit = Math.max(maxJustSubmitted, closedRouteFloor + normalizedHandoverNames.length) + 1;
+      setDriverPreferredRouteNumToday(currentUser.id, nextAfterSubmit);
+
       const skipped = saved && Array.isArray(saved.skippedOrderIds) ? saved.skippedOrderIds.length : 0;
       setSubmitMessage({
         type: 'success',
@@ -316,7 +460,7 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
       setAdditionalFee('');
       setFeeNote('');
       setFeeImage('');
-      setRouteHandovers([{ id: Date.now().toString(), name: 'Tuyến mới', image: '' }]);
+      setRouteHandovers([{ id: Date.now().toString(), name: `Tuyến ${nextAfterSubmit}`, image: '' }]);
       localStorage.removeItem(routeStorageKey);
 
       loadMyReports();
@@ -512,20 +656,50 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
             </p>
           </div>
           <button
-            onClick={() =>
+            type="button"
+            onClick={() => {
+              let maxNum = closedRouteFloor;
+              routeHandovers.forEach((r) => {
+                const n = parseRouteNumber(r.name);
+                if (n !== null && n > maxNum) maxNum = n;
+              });
+              let nextNum = maxNum + 1;
+              while (lockedRouteNumsSet.has(nextNum)) nextNum += 1;
               setRouteHandovers([
                 ...routeHandovers,
-                { id: Date.now().toString(), name: `Tuyến ${routeHandovers.length + 1}`, image: '' }
-              ])
-            }
+                { id: Date.now().toString(), name: `Tuyến ${nextNum}`, image: '' }
+              ]);
+            }}
             className="bg-blue-600 text-white px-3 py-2 rounded-xl text-xs font-bold hover:bg-blue-700 shadow active:scale-95 transition-all flex items-center gap-1.5"
           >
             + Thêm tuyến
           </button>
         </div>
 
+        {excludedRoutesWithOrders.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+            <span className="text-[11px] font-medium text-slate-500">Tuyến chưa chọn nộp đợt này:</span>
+            {excludedRoutesWithOrders.map((rName) => (
+              <button
+                key={rName}
+                type="button"
+                onClick={() =>
+                  setRouteHandovers((prev) => [...prev, { id: `${Date.now()}-${rName}`, name: rName, image: '' }])
+                }
+                className="text-[11px] font-bold bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 px-2.5 py-1 rounded-lg transition-colors"
+              >
+                + Nộp kèm {rName}
+              </button>
+            ))}
+          </div>
+        )}
+
         <div className="space-y-4 mt-4 relative">
-          {routeHandovers.map((route, index) => (
+          {routeHandovers.map((route, index) => {
+            const routeOrders = getOrdersForRoute(route.name);
+            const routeCod = getRouteCOD(route.name);
+            const isExpanded = Boolean(expandedRoutes[route.id]);
+            return (
             <div
               key={route.id}
               className="bg-white rounded-2xl p-4 border border-blue-50 shadow-sm relative flex flex-col gap-3"
@@ -542,7 +716,7 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
 
               <div className="flex items-center gap-2">
                 <div className="w-8 h-8 rounded-full bg-blue-50 text-blue-600 flex items-center justify-center font-bold text-sm border border-blue-100 flex-none">
-                  {index + 1}
+                  {parseRouteNumber(route.name) ?? index + 1}
                 </div>
                 <div className="flex flex-col w-full">
                   <input
@@ -556,13 +730,57 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
                     className="font-extrabold text-gray-800 text-base bg-transparent border border-transparent hover:border-gray-200 focus:border-blue-500 rounded-lg outline-none w-full px-2 py-1 transition-colors"
                     placeholder="VD: Tuyến 1..."
                   />
-                  {route.name.trim() && getRouteCOD(route.name) > 0 && (
-                    <div className="text-xs font-bold text-green-600 mt-1 bg-green-50 self-start px-2 py-0.5 rounded border border-green-100">
-                      Thu hộ tuyến này: {getRouteCOD(route.name).toLocaleString()} đ
+                  {routeOrders.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 mt-1 px-2">
+                      <span className="text-xs font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-100 tabular-nums">
+                        {routeOrders.length} đơn • {routeCod.toLocaleString()}đ
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedRoutes((prev) => ({ ...prev, [route.id]: !prev[route.id] }))
+                        }
+                        className="text-xs font-semibold text-blue-600 hover:text-blue-700 inline-flex items-center gap-1"
+                      >
+                        {isExpanded ? 'Ẩn danh sách đơn' : `Xem ${routeOrders.length} đơn trong tuyến`}
+                        <svg
+                          className={`w-3.5 h-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`}
+                          fill="none"
+                          stroke="currentColor"
+                          viewBox="0 0 24 24"
+                        >
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                        </svg>
+                      </button>
                     </div>
                   )}
                 </div>
               </div>
+
+              {isExpanded && routeOrders.length > 0 && (
+                <div className="bg-slate-50 rounded-xl border border-slate-200/80 divide-y divide-slate-200/60 overflow-hidden tabular-nums">
+                  {routeOrders.map((ord) => {
+                    const actual = getOrderActualCOD(ord);
+                    return (
+                      <div key={ord.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0 flex-1">
+                          <div className="font-semibold text-slate-800 truncate">
+                            <span className="font-mono text-[11px] text-blue-700 mr-1.5">{ord.id}</span>
+                            {ord.customerName}
+                          </div>
+                          <div className="text-[11px] text-slate-500 truncate">{ord.address}</div>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <div className="font-bold text-emerald-600">{(actual ?? ord.orderValue ?? 0).toLocaleString()}đ</div>
+                          <div className="text-[10px] text-slate-500">
+                            {formatPaymentMethod(ord.paymentMethod || ord.codTransaction?.method)}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               <div className="flex gap-2 w-full mt-1">
                 <button
@@ -604,7 +822,8 @@ const CODReport: React.FC<CODReportProps> = ({ orders, onSubmitted }) => {
                 </div>
               )}
             </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 

@@ -1,4 +1,11 @@
-import { Order, OrderStatus, Customer, PaymentMethod } from '../types';
+import {
+  Order,
+  OrderStatus,
+  Customer,
+  PaymentMethod,
+  computeDriverActiveRouteToday,
+  getDriverPreferredRouteNumToday
+} from '../types';
 import { getAllDrivers, getAuthHeaders } from './authService';
 import { APP_CONFIG, isServerMode, isGoogleMode } from '../../config';
 import { geocodeAddress } from '../services/geoService';
@@ -199,7 +206,8 @@ export const updateOrder = async (updatedOrder: Order): Promise<Order> => {
           cancelReason: updatedOrder.cancelReason,
           isSettled: updatedOrder.isSettled,
           completedAtFormatted: updatedOrder.completedAtFormatted,
-          overtimeString: updatedOrder.overtimeString
+          overtimeString: updatedOrder.overtimeString,
+          routeId: updatedOrder.routeId
         })
       });
       if (res.ok) {
@@ -238,16 +246,44 @@ export const updateOrder = async (updatedOrder: Order): Promise<Order> => {
   return updatedOrder;
 };
 
+export const updateOrderRoute = async (orderId: string, routeId: string): Promise<Order> => {
+  if (isServerMode()) {
+    const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/orders/${encodeURIComponent(orderId)}/route`, {
+      method: 'PUT',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ routeId })
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      const err: any = new Error(errBody.error || 'Không thể chọn tuyến cho đơn hàng');
+      err.status = res.status;
+      throw err;
+    }
+    const updated = await res.json();
+    localOrders = localOrders.map((o) => (o.id === orderId ? updated : o));
+    saveLocalOrders();
+    return updated;
+  }
+  const existing = localOrders.find((o) => o.id === orderId);
+  if (!existing) throw new Error('Không tìm thấy đơn hàng');
+  return updateOrder({ ...existing, routeId });
+};
+
 export const claimOrderByDriver = async (
   orderId: string,
   driverId: string,
-  driverName: string
+  driverName: string,
+  preferredRouteId?: string
 ): Promise<Order> => {
+  const prefNum = getDriverPreferredRouteNumToday(driverId);
+  const effectivePreferredRoute =
+    preferredRouteId || (prefNum > 0 ? `Tuyến ${prefNum}` : undefined);
+
   if (isServerMode()) {
     const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/orders/${encodeURIComponent(orderId)}/claim`, {
       method: 'POST',
       headers: getAuthHeaders(),
-      body: JSON.stringify({ driverId, driverName })
+      body: JSON.stringify({ driverId, driverName, routeId: effectivePreferredRoute })
     });
     if (res.status === 409 || res.status === 403) {
       const errBody = await res.json().catch(() => ({}));
@@ -264,7 +300,18 @@ export const claimOrderByDriver = async (
   }
   const existing = localOrders.find((o) => o.id === orderId);
   if (!existing) throw new Error('Không tìm thấy đơn hàng');
-  const fallbackUpdated: Order = { ...existing, driverId, driverName, status: OrderStatus.ASSIGNED };
+  const routeState = computeDriverActiveRouteToday({
+    driverId,
+    driverName,
+    orders: localOrders
+  });
+  const fallbackUpdated: Order = {
+    ...existing,
+    driverId,
+    driverName,
+    routeId: effectivePreferredRoute || existing.routeId || routeState.currentRouteName,
+    status: OrderStatus.ASSIGNED
+  };
   return updateOrder(fallbackUpdated);
 };
 

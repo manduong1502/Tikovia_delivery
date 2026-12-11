@@ -1,7 +1,14 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { User, UserRole, Customer, isTodayDate } from '../types';
+import {
+  User,
+  UserRole,
+  Customer,
+  computeDriverActiveRouteToday,
+  setDriverPreferredRouteNumToday,
+  parseRouteNumber
+} from '../types';
 import { searchCustomers, getCustomers, getOrders } from '../services/mockDb';
-import { getAllDrivers } from '../services/authService';
+import { getAllDrivers, getShiftReports } from '../services/authService';
 import { searchAddressSuggestions } from '../services/geoService';
 import CameraCapture from './CameraCapture';
 import MapPicker from './MapPicker';
@@ -82,41 +89,57 @@ const CreateOrderForm: React.FC<CreateOrderFormProps> = ({ onSubmit, onCancel, c
   const [customerSuggestions, setCustomerSuggestions] = useState<Customer[]>([]);
   const [showCustSuggestions, setShowCustSuggestions] = useState(false);
   const [showMapPicker, setShowMapPicker] = useState(false);
+  const [nextRouteStepNum, setNextRouteStepNum] = useState<number>(2);
+  const [currentRouteHasOpenOrders, setCurrentRouteHasOpenOrders] = useState<boolean>(false);
 
   useEffect(() => {
     getCustomers().catch(() => {});
     if (isManager) {
       getAllDrivers().then(setDriversList).catch(() => {});
     }
+  }, [isManager]);
 
+  useEffect(() => {
+    let cancelled = false;
     const fetchDefaultRoute = async () => {
+      if (isManager && !selectedDriverId) {
+        // Đơn tạo mới chưa gán tài xế: để trống để khi tài xế nào nhận đơn sẽ tự gán đúng Tuyến hiện tại của tài xế đó
+        setRouteName((prev) => (prev && parseRouteNumber(prev) === null ? prev : ''));
+        setCurrentRouteHasOpenOrders(false);
+        return;
+      }
+
+      const targetDriver = isManager
+        ? driversList.find((d) => d.id === selectedDriverId)
+        : currentUser;
+      if (!targetDriver) return;
+
       try {
-        const orders = await getOrders();
-        const allTodayRoutes = orders.filter((o) => {
-          const isToday = isTodayDate(o.createdAt, o.id);
-          const isMyRoute =
-            currentUser && currentUser.role === UserRole.DRIVER ? o.driverId === currentUser.id : true;
-          return isToday && isMyRoute;
+        const [orders, shifts] = await Promise.all([
+          getOrders().catch(() => []),
+          getShiftReports().catch(() => [])
+        ]);
+        if (cancelled) return;
+        const routeState = computeDriverActiveRouteToday({
+          driverId: targetDriver.id,
+          driverName: targetDriver.fullName,
+          driverUsername: targetDriver.username,
+          orders,
+          shiftReports: shifts,
+          ignoreLocalOverride: isManager
         });
-
-        let maxRouteNumber = 0;
-        allTodayRoutes.forEach((o) => {
-          if (o.routeId && o.routeId.toLowerCase().includes('tuyến')) {
-            const match = o.routeId.match(/tuyến\s*(\d+)/i);
-            if (match && match[1]) {
-              const num = parseInt(match[1], 10);
-              if (num > maxRouteNumber) maxRouteNumber = num;
-            }
-          }
-        });
-
-        setRouteName(`Tuyến ${maxRouteNumber + 1}`);
+        setRouteName(routeState.currentRouteName);
+        setNextRouteStepNum(routeState.nextStepRouteNum);
+        setCurrentRouteHasOpenOrders(routeState.activeOpenRouteNum !== null);
       } catch {
-        setRouteName('Tuyến 1');
+        if (!cancelled) setRouteName('Tuyến 1');
       }
     };
     fetchDefaultRoute();
-  }, [currentUser, isManager]);
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser, isManager, selectedDriverId, driversList]);
 
   useEffect(() => {
     if (successMsg) {
@@ -325,12 +348,18 @@ const CreateOrderForm: React.FC<CreateOrderFormProps> = ({ onSubmit, onCancel, c
       }
     }
 
-    const finalRouteId = routeName.trim() || 'Tuyến 1';
     const assignedDriverObj = isManager
       ? driversList.find((d) => d.id === selectedDriverId)
       : currentUser?.role === UserRole.DRIVER
       ? currentUser
       : undefined;
+    const finalRouteId = routeName.trim() || (assignedDriverObj ? 'Tuyến 1' : '');
+    if (currentUser?.role === UserRole.DRIVER) {
+      const chosenNum = parseRouteNumber(finalRouteId);
+      if (chosenNum && chosenNum > 1) {
+        setDriverPreferredRouteNumToday(currentUser.id, chosenNum);
+      }
+    }
 
     const itemsToSubmit: QueuedOrder[] = [...orderQueue].reverse();
     if (hasDraftInForm && customerName.trim() && address.trim()) {
@@ -505,12 +534,31 @@ const CreateOrderForm: React.FC<CreateOrderFormProps> = ({ onSubmit, onCancel, c
 
             <div className="grid grid-cols-1 gap-3 p-3 bg-blue-50 border border-blue-100 rounded-xl">
               <div>
-                <label className="block text-xs font-bold text-blue-700 mb-1 uppercase">Tên Tuyến</label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-bold text-blue-700 uppercase">Tên Tuyến</label>
+                  {currentRouteHasOpenOrders && (!isManager || Boolean(selectedDriverId)) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRouteName(`Tuyến ${nextRouteStepNum}`);
+                        setCurrentRouteHasOpenOrders(false);
+                        setNextRouteStepNum((n) => n + 1);
+                      }}
+                      className="text-[11px] font-bold text-blue-700 bg-white hover:bg-blue-100 border border-blue-200 px-2.5 py-0.5 rounded-full transition-colors"
+                    >
+                      + Tạo sang Tuyến {nextRouteStepNum}
+                    </button>
+                  )}
+                </div>
                 <input
                   type="text"
                   value={routeName}
                   onChange={(e) => setRouteName(e.target.value)}
-                  placeholder="VD: Tuyến 1, Tuyến Sáng..."
+                  placeholder={
+                    isManager && !selectedDriverId
+                      ? 'Để trống: tự gán theo Tuyến của tài xế nhận đơn'
+                      : 'VD: Tuyến 1, Tuyến 2...'
+                  }
                   className="w-full p-2.5 bg-white border border-blue-200 rounded-lg focus:ring-2 focus:ring-blue-400 outline-none text-blue-900 font-bold"
                 />
               </div>
