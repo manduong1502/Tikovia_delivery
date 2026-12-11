@@ -79,12 +79,25 @@ p {
   cursor: pointer;
 }
 
-/* Leaflet map styles */
+/* Leaflet map styles (override Tailwind preflight img max-width: 100% so tiles render on PC desktop) */
 .leaflet-container {
   background-color: #f1f5f9 !important;
   width: 100% !important;
   height: 100% !important;
   font-family: 'Be Vietnam Pro', system-ui, sans-serif !important;
+}
+
+.leaflet-container img,
+.leaflet-pane img,
+.leaflet-tile {
+  max-width: none !important;
+  max-height: none !important;
+}
+
+.custom-pin,
+.driver-live-icon {
+  background: transparent !important;
+  border: none !important;
 }
 
 .driver-icon {

@@ -11,7 +11,7 @@
     <meta name="theme-color" content="#2563eb" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="SmartLogistics" />
+    <meta name="apple-mobile-web-app-title" content="Tikovia" />
     <link rel="apple-touch-icon" href="./icons/icon-192x192.png" />
 
     <style>
@@ -23,66 +23,21 @@
             -webkit-font-smoothing: antialiased;
             -moz-osx-font-smoothing: grayscale;
         }
-        * {
-            -webkit-backface-visibility: hidden;
-            backface-visibility: hidden;
-        }
-        /* CSS quan trọng: Đảm bảo container của Leaflet luôn có màu nền hiển thị */
+        /* Giữ nguyên cơ chế translate3d của Leaflet & chặn Tailwind Preflight (img { max-width: 100% }) làm mất ảnh tile trên PC desktop */
         .leaflet-container { 
-            background-color: #f3f4f6 !important; 
+            background-color: #f1f5f9 !important; 
             width: 100% !important;
             height: 100% !important;
-            display: block !important;
-            position: relative !important;
-            z-index: 1 !important;
-            opacity: 1 !important;
-            top: 0 !important;
-            left: 0 !important;
+            z-index: 1;
         }
-        .leaflet-pane {
-            display: block !important;
-            visibility: visible !important;
-            opacity: 1 !important;
-            -webkit-backface-visibility: visible;
-            backface-visibility: visible;
-            -webkit-perspective: none;
-            perspective: none;
-            transform: none !important;
-            -webkit-transform: none !important;
-        }
-        .leaflet-tile-pane {
-            display: block !important;
-            visibility: visible !important;
-            opacity: 1 !important;
-            z-index: 2 !important;
-            -webkit-backface-visibility: visible;
-            backface-visibility: visible;
-            image-rendering: crisp-edges;
-            image-rendering: -webkit-optimize-contrast;
-        }
-        .leaflet-overlay-pane {
-            display: block !important;
-            visibility: visible !important;
-            opacity: 1 !important;
-            z-index: 400 !important;
-            -webkit-backface-visibility: visible;
-            backface-visibility: visible;
-        }
+        .leaflet-container img,
+        .leaflet-pane img,
         .leaflet-tile {
-            display: block !important;
-            opacity: 1 !important;
-            image-rendering: crisp-edges;
-            image-rendering: -webkit-optimize-contrast;
+            max-width: none !important;
+            max-height: none !important;
         }
-        .leaflet-map-pane svg,
-        .leaflet-map-pane canvas {
-            display: block !important;
-            opacity: 1 !important;
-            visibility: visible !important;
-            -webkit-backface-visibility: visible;
-            backface-visibility: visible;
-            image-rendering: crisp-edges;
-            image-rendering: -webkit-optimize-contrast;
+        .leaflet-container svg {
+            max-width: none !important;
         }
         .no-scrollbar::-webkit-scrollbar { display: none; }
         .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }

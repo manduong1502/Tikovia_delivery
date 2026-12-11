@@ -15,60 +15,6 @@ const MapPicker: React.FC<MapPickerProps> = ({ onLocationSelected, onCancel, ini
   const markerRef = useRef<L.Marker | null>(null);
   const [address, setAddress] = useState<string>('Đang lấy địa chỉ...');
   const [isLoading, setIsLoading] = useState(false);
-  const defaultIcon = L.icon({
-    iconUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon.png',
-    shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
-    iconSize: [25, 41],
-    iconAnchor: [12, 41],
-    popupAnchor: [1, -34],
-    shadowSize: [41, 41]
-  });
-
-  useEffect(() => {
-    if (mapRef.current && !mapInstanceRef.current) {
-      getCurrentLocation()
-        .then((loc) => {
-          const center = initialLocation || { lat: loc.lat, lng: loc.lng };
-          const map = L.map(mapRef.current!).setView([center.lat, center.lng], 15);
-          L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-            maxZoom: 19,
-            attribution: '© OpenStreetMap',
-          }).addTo(map);
-
-          const marker = L.marker([center.lat, center.lng], { icon: defaultIcon }).addTo(map);
-          markerRef.current = marker;
-
-          // Reverse geocode initial
-          updateAddress(center.lat, center.lng);
-
-          // Click event
-          map.on('click', (e: L.LeafletMouseEvent) => {
-            const { lat, lng } = e.latlng;
-            marker.setLatLng([lat, lng]);
-            updateAddress(lat, lng);
-          });
-
-          mapInstanceRef.current = map;
-        })
-        .catch(() => {
-          // Fallback default Da Nang
-          const center = { lat: 16.047079, lng: 108.206230 };
-          const map = L.map(mapRef.current!).setView([center.lat, center.lng], 13);
-          L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-            maxZoom: 19,
-            attribution: '© OpenStreetMap',
-          }).addTo(map);
-          mapInstanceRef.current = map;
-        });
-    }
-
-    return () => {
-      if (mapInstanceRef.current) {
-        mapInstanceRef.current.remove();
-        mapInstanceRef.current = null;
-      }
-    };
-  }, [initialLocation]);
 
   const updateAddress = async (lat: number, lng: number) => {
     setIsLoading(true);
@@ -81,6 +27,83 @@ const MapPicker: React.FC<MapPickerProps> = ({ onLocationSelected, onCancel, ini
       setIsLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (!mapRef.current) return;
+    let cancelled = false;
+
+    const startCenter = initialLocation || { lat: 16.0544, lng: 108.2022 };
+    const pinIcon = L.divIcon({
+      className: 'custom-pin',
+      html: `<div style="background-color: #2563eb; width: 28px; height: 28px; border-radius: 50%; border: 3px solid white; box-shadow: 0 3px 10px rgba(37,99,235,0.45); display: flex; align-items: center; justify-content: center; color: white; font-weight: bold; font-size: 14px;">•</div>`,
+      iconSize: [28, 28],
+      iconAnchor: [14, 14]
+    });
+
+    const map = L.map(mapRef.current, { zoomControl: true }).setView(
+      [startCenter.lat, startCenter.lng],
+      initialLocation ? 16 : 13
+    );
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '© OpenStreetMap'
+    }).addTo(map);
+
+    const marker = L.marker([startCenter.lat, startCenter.lng], { icon: pinIcon, draggable: true }).addTo(map);
+    markerRef.current = marker;
+    mapInstanceRef.current = map;
+
+    updateAddress(startCenter.lat, startCenter.lng);
+
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      const { lat, lng } = e.latlng;
+      marker.setLatLng([lat, lng]);
+      updateAddress(lat, lng);
+    });
+
+    marker.on('dragend', () => {
+      const { lat, lng } = marker.getLatLng();
+      updateAddress(lat, lng);
+    });
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            try {
+              map.invalidateSize(false);
+            } catch {}
+          })
+        : null;
+    ro?.observe(mapRef.current);
+    const t1 = setTimeout(() => {
+      try {
+        map.invalidateSize(true);
+      } catch {}
+    }, 100);
+
+    // Nếu chưa có tọa độ ban đầu và thiết bị có bật GPS thì tự di chuyển tới vị trí hiện tại
+    if (!initialLocation) {
+      getCurrentLocation()
+        .then((loc) => {
+          if (cancelled || !mapInstanceRef.current || !markerRef.current) return;
+          mapInstanceRef.current.setView([loc.lat, loc.lng], 15);
+          markerRef.current.setLatLng([loc.lat, loc.lng]);
+          updateAddress(loc.lat, loc.lng);
+        })
+        .catch(() => {
+          // Giữ nguyên tâm Đà Nẵng mặc định trên PC desktop để người dùng click chọn điểm bất kỳ
+        });
+    }
+
+    return () => {
+      cancelled = true;
+      clearTimeout(t1);
+      ro?.disconnect();
+      map.remove();
+      mapInstanceRef.current = null;
+      markerRef.current = null;
+    };
+  }, [initialLocation]);
 
   const handleConfirm = () => {
     if (markerRef.current) {
@@ -95,7 +118,10 @@ const MapPicker: React.FC<MapPickerProps> = ({ onLocationSelected, onCancel, ini
         <button onClick={onCancel} className="text-slate-700 text-sm font-semibold px-4 py-1.5 bg-slate-100 hover:bg-slate-200 rounded-full transition-colors">
           Hủy
         </button>
-        <h2 className="font-bold text-base text-slate-900">Chọn vị trí giao hàng</h2>
+        <div className="text-center">
+          <h2 className="font-bold text-base text-slate-900">Chọn vị trí giao hàng</h2>
+          <p className="text-[11px] text-slate-500">Bấm lên bản đồ hoặc kéo chấm xanh tới đúng địa chỉ</p>
+        </div>
         <div className="w-[60px]"></div>
       </div>
 
@@ -103,16 +129,16 @@ const MapPicker: React.FC<MapPickerProps> = ({ onLocationSelected, onCancel, ini
         <div ref={mapRef} className="absolute inset-0 z-0" />
         <button
           onClick={handleConfirm}
-          className="absolute bottom-5 right-0 z-[1000] shadow-lg text-blue-600 font-bold px-6 py-3 bg-white border-2 border-blue-500 rounded-full hover:bg-blue-50 active:scale-95 transition-transform"
+          className="absolute bottom-5 right-4 z-[1000] shadow-lg text-white font-bold px-6 py-3 bg-blue-600 hover:bg-blue-700 rounded-full active:scale-95 transition-all"
         >
-          Xác nhận
+          Xác nhận vị trí này
         </button>
       </div>
 
-      <div className="p-4 bg-gray-50 border-t border-gray-200 z-10">
-        <p className="font-medium text-sm text-gray-500 mb-1">Địa chỉ đã chọn:</p>
-        <p className="font-bold text-gray-800 line-clamp-2">
-          {isLoading ? 'Đang tải...' : address}
+      <div className="p-4 bg-slate-50 border-t border-slate-200 z-10">
+        <p className="font-medium text-xs text-slate-500 mb-1">Địa chỉ đã chọn:</p>
+        <p className="font-bold text-sm text-slate-800 line-clamp-2">
+          {isLoading ? 'Đang xác định tên đường...' : address}
         </p>
       </div>
     </div>

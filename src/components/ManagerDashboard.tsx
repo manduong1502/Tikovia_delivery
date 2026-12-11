@@ -14,6 +14,8 @@ import {
   formatPaymentMethod,
   matchesOrderDateFilter,
   formatOrderShortDate,
+  hasAssignedDriver,
+  sortOverviewOrders,
   isPlaceholderCoord
 } from '../types';
 import { createDriver, getAllUsers, updateUser, deleteUser, getCurrentUser } from '../services/authService';
@@ -230,13 +232,13 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
     const now = new Date();
     const customRange = { from: customFromDate, to: customToDate };
 
-    return orders.filter((o) => {
+    const matched = orders.filter((o) => {
       // 1. Lọc theo ngày (mặc định "Hôm nay" reset sạch theo ngày mới; có thể chọn ngày cũ hoặc xem tất cả lịch sử)
       if (!matchesOrderDateFilter(o, dateFilter, now, customRange)) return false;
 
       // 2. Lọc theo Tài xế
       if (driverFilter === 'UNASSIGNED') {
-        if (o.driverId && o.driverId !== 'unknown' && o.driverId !== '') return false;
+        if (hasAssignedDriver(o)) return false;
       } else if (driverFilter !== 'ALL') {
         if (o.driverId !== driverFilter && o.driverName !== driverFilter) return false;
       }
@@ -257,6 +259,9 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
 
       return true;
     });
+
+    // Đưa các đơn đã có tài xế nhận lên trên cùng để dễ theo dõi ở trang tổng quan
+    return sortOverviewOrders(matched);
   }, [orders, dateFilter, customFromDate, customToDate, driverFilter, statusFilter, searchQuery]);
 
   const totalTablePages = Math.max(1, Math.ceil(filteredOrders.length / ADMIN_PAGE_SIZE));
@@ -629,107 +634,149 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
     setOrders((prev) => [created, ...prev.filter((o) => o.id !== created.id)]);
   };
 
-  // --- MAP EFFECT ---
-  useEffect(() => {
-    if (activeTab === 'MAP' && mapContainerRef.current && !mapInstanceRef.current) {
-      const pinnedOrders = filteredOrders.filter(
-        (o) => o.location && !isPlaceholderCoord(o.location.lat, o.location.lng)
-      );
-      const centerLat = pinnedOrders.length > 0 ? pinnedOrders[0].location.lat : 16.0544;
-      const centerLng = pinnedOrders.length > 0 ? pinnedOrders[0].location.lng : 108.2022;
+  // --- MAP LIFECYCLE & MARKERS ---
+  const hasAutoFittedMapRef = useRef(false);
 
-      const map = L.map(mapContainerRef.current).setView([centerLat, centerLng], 13);
-      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        maxZoom: 19,
-        attribution: '© OpenStreetMap'
-      }).addTo(map);
-
-      setTimeout(() => {
-        try {
-          map.invalidateSize(true);
-          if (pinnedOrders.length > 0) {
-            const bounds = L.latLngBounds(pinnedOrders.map((o) => [o.location.lat, o.location.lng]));
-            map.fitBounds(bounds, { padding: [50, 50] });
-          }
-        } catch {}
-      }, 300);
-
-      mapInstanceRef.current = map;
-    }
-
-    if (activeTab === 'MAP' && mapInstanceRef.current) {
-      const map = mapInstanceRef.current;
-
-      map.eachLayer((layer: any) => {
-        if (layer instanceof L.Marker) map.removeLayer(layer);
-      });
-
-      const markers = L.featureGroup();
-      const pinnedOrders = filteredOrders.filter(
-        (o) => o.location && !isPlaceholderCoord(o.location.lat, o.location.lng)
-      );
-      pinnedOrders.forEach((order: Order) => {
-        if (!order.location || !order.location.lat || !order.location.lng) return;
-        let color = '#3b82f6';
-        if (order.status === OrderStatus.DELIVERED) color = '#22c55e';
-        if (order.status === OrderStatus.ASSIGNED) color = '#9ca3af';
-        if (order.status === OrderStatus.ARRIVED) color = '#a855f7';
-        if (order.status === OrderStatus.CANCELED) color = '#ef4444';
-
-        const markerHtml = `<div style="background-color: ${color}; width: 24px; height: 24px; border-radius: 50%; border: 2px solid white; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 4px rgba(0,0,0,0.3); color: white; font-weight: bold; font-size: 10px;">${
-          order.status === OrderStatus.DELIVERED ? '✓' : ''
-        }</div>`;
-        const icon = L.divIcon({
-          className: 'custom-pin',
-          html: markerHtml,
-          iconSize: [24, 24],
-          iconAnchor: [12, 12]
-        });
-
-        const codValue = (order.orderValue || 0).toLocaleString();
-        const marker = L.marker([order.location.lat, order.location.lng], { icon }).bindPopup(
-          `<b>${order.id}</b><br/>KH: ${order.customerName}<br/>Tài xế: ${
-            order.driverName || 'Chưa gán'
-          }<br/>COD: ${codValue}đ<br/>Trạng thái: ${statusLabels[order.status]}`
-        );
-        markers.addLayer(marker);
-      });
-      if (pinnedOrders.length > 0) markers.addTo(map);
-
-      liveDrivers.forEach((driver) => {
-        if (driver.lat && driver.lng) {
-          const driverIcon = L.divIcon({
-            className: 'driver-live-icon',
-            html: `<div style="background-color: #ef4444; width: 32px; height: 32px; border-radius: 50%; border: 3px solid white; box-shadow: 0 0 15px rgba(239, 68, 68, 0.6); display: flex; align-items: center; justify-content: center; position: relative;">
-                    <svg style="width: 18px; height: 18px; color: white;" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
-                   </div>`,
-            iconSize: [32, 32],
-            iconAnchor: [16, 16]
-          });
-
-          L.marker([driver.lat, driver.lng], { icon: driverIcon, zIndexOffset: 1000 })
-            .bindPopup(
-              `<div style="text-align: center; min-width: 120px;">
-                <b style="color: #dc2626; font-size: 14px;">${driver.name}</b>
-                <div style="font-size: 11px; color: #666; margin-top: 4px;">
-                  Đang giao: <b>${driver.orderId || 'Trống'}</b>
-                </div>
-                <div style="font-size: 10px; color: #999; margin-top: 2px;">
-                  Cập nhật: ${new Date(driver.lastUpdated).toLocaleTimeString('vi-VN')}
-                </div>
-              </div>`
-            )
-            .addTo(map);
+  const fitManagerMapBounds = () => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    try {
+      map.invalidateSize(true);
+      const pts: [number, number][] = [];
+      filteredOrders.forEach((o) => {
+        if (o.location && !isPlaceholderCoord(o.location.lat, o.location.lng)) {
+          pts.push([o.location.lat, o.location.lng]);
         }
       });
-    }
+      liveDrivers.forEach((d) => {
+        if (d.lat && d.lng) pts.push([d.lat, d.lng]);
+      });
+      if (pts.length > 0) {
+        map.fitBounds(L.latLngBounds(pts), { padding: [50, 50], maxZoom: 16 });
+      } else {
+        map.setView([16.0544, 108.2022], 13);
+      }
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (activeTab !== 'MAP' || !mapContainerRef.current) return;
+    hasAutoFittedMapRef.current = false;
+
+    const map = L.map(mapContainerRef.current, { zoomControl: true }).setView([16.0544, 108.2022], 13);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '© OpenStreetMap'
+    }).addTo(map);
+    mapInstanceRef.current = map;
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            try {
+              map.invalidateSize(false);
+            } catch {}
+          })
+        : null;
+    ro?.observe(mapContainerRef.current);
+
+    const t1 = setTimeout(() => {
+      try {
+        map.invalidateSize(true);
+      } catch {}
+    }, 100);
+    const t2 = setTimeout(() => {
+      try {
+        map.invalidateSize(true);
+      } catch {}
+    }, 450);
 
     return () => {
-      if (activeTab !== 'MAP' && mapInstanceRef.current) {
-        mapInstanceRef.current.remove();
-        mapInstanceRef.current = null;
-      }
+      clearTimeout(t1);
+      clearTimeout(t2);
+      ro?.disconnect();
+      map.remove();
+      mapInstanceRef.current = null;
     };
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (activeTab !== 'MAP' || !mapInstanceRef.current) return;
+    const map = mapInstanceRef.current;
+
+    map.eachLayer((layer: any) => {
+      if (layer instanceof L.Marker) map.removeLayer(layer);
+    });
+
+    const markers = L.featureGroup();
+    const pinnedOrders = filteredOrders.filter(
+      (o) => o.location && !isPlaceholderCoord(o.location.lat, o.location.lng)
+    );
+    pinnedOrders.forEach((order: Order) => {
+      if (!order.location || !order.location.lat || !order.location.lng) return;
+      let color = '#3b82f6';
+      let symbol = '';
+      if (order.status === OrderStatus.DELIVERED) {
+        color = '#22c55e';
+        symbol = '✓';
+      } else if (order.status === OrderStatus.ASSIGNED) {
+        color = '#9ca3af';
+      } else if (order.status === OrderStatus.ARRIVED) {
+        color = '#a855f7';
+      } else if (order.status === OrderStatus.CANCELED) {
+        color = '#dc2626';
+        symbol = '✕';
+      }
+
+      const markerHtml = `<div style="background-color: ${color}; width: 24px; height: 24px; border-radius: 50%; border: 2px solid white; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 5px rgba(0,0,0,0.35); color: white; font-weight: bold; font-size: 11px;">${symbol}</div>`;
+      const icon = L.divIcon({
+        className: 'custom-pin',
+        html: markerHtml,
+        iconSize: [24, 24],
+        iconAnchor: [12, 12]
+      });
+
+      const codValue = (order.orderValue || 0).toLocaleString();
+      const marker = L.marker([order.location.lat, order.location.lng], { icon }).bindPopup(
+        `<b>${order.id}</b><br/>KH: ${order.customerName}<br/>Tài xế: ${
+          order.driverName || 'Chưa gán'
+        }<br/>COD: ${codValue}đ<br/>Trạng thái: ${statusLabels[order.status]}`
+      );
+      markers.addLayer(marker);
+    });
+    if (pinnedOrders.length > 0) markers.addTo(map);
+
+    liveDrivers.forEach((driver) => {
+      if (driver.lat && driver.lng) {
+        const driverIcon = L.divIcon({
+          className: 'driver-live-icon',
+          html: `<div style="background-color: #ef4444; width: 34px; height: 34px; border-radius: 50%; border: 3px solid white; box-shadow: 0 0 14px rgba(239, 68, 68, 0.65); display: flex; align-items: center; justify-content: center; position: relative;">
+                  <svg style="width: 18px; height: 18px; color: white;" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+                 </div>`,
+          iconSize: [34, 34],
+          iconAnchor: [17, 17]
+        });
+
+        L.marker([driver.lat, driver.lng], { icon: driverIcon, zIndexOffset: 1000 })
+          .bindPopup(
+            `<div style="text-align: center; min-width: 120px;">
+              <b style="color: #dc2626; font-size: 14px;">${driver.name}</b>
+              <div style="font-size: 11px; color: #666; margin-top: 4px;">
+                Đang giao: <b>${driver.orderId || 'Trống'}</b>
+              </div>
+              <div style="font-size: 10px; color: #999; margin-top: 2px;">
+                Cập nhật: ${new Date(driver.lastUpdated).toLocaleTimeString('vi-VN')}
+              </div>
+            </div>`
+          )
+          .addTo(map);
+      }
+    });
+
+    if (!hasAutoFittedMapRef.current && (pinnedOrders.length > 0 || liveDrivers.length > 0)) {
+      hasAutoFittedMapRef.current = true;
+      setTimeout(fitManagerMapBounds, 150);
+    }
   }, [activeTab, filteredOrders, liveDrivers]);
 
   if (showCreateOrder) {
@@ -943,8 +990,19 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
 
             {/* Bảng danh sách đơn hàng */}
             <div className="bg-white rounded-xl border border-slate-200/80 overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-200/80 font-semibold text-slate-800 bg-slate-50/70 flex justify-between items-center">
-                <span className="text-sm tabular-nums">Danh sách đơn hàng ({filteredOrders.length})</span>
+              <div className="px-4 py-3 border-b border-slate-200/80 font-semibold text-slate-800 bg-slate-50/70 flex flex-wrap justify-between items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm tabular-nums">Danh sách đơn hàng ({filteredOrders.length})</span>
+                  {(() => {
+                    const claimedCnt = filteredOrders.filter((o) => hasAssignedDriver(o)).length;
+                    const unassignedCnt = filteredOrders.length - claimedCnt;
+                    return (
+                      <span className="text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200 px-2.5 py-0.5 rounded-full tabular-nums">
+                        Đã nhận: {claimedCnt} • Chưa gán: {unassignedCnt}
+                      </span>
+                    );
+                  })()}
+                </div>
                 <button
                   onClick={async () => {
                     setIsRefreshing(true);
@@ -972,12 +1030,15 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                     {pagedOrders.map((order) => {
                       const actualCOD = getOrderActualCOD(order);
                       const shortDate = formatOrderShortDate(order);
+                      const isClaimed = hasAssignedDriver(order);
 
                       return (
                         <tr
                           key={order.id}
                           onClick={() => openOrderDetail(order)}
-                          className="hover:bg-blue-50/50 cursor-pointer transition-colors"
+                          className={`hover:bg-blue-50/60 cursor-pointer transition-colors ${
+                            isClaimed ? 'bg-blue-50/25' : ''
+                          }`}
                         >
                           <td className="px-4 py-3 font-semibold text-blue-600 whitespace-nowrap text-xs sm:text-sm">
                             <div>{order.routeId || order.id}</div>
@@ -992,15 +1053,16 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
                             )}
                           </td>
                           <td className="px-4 py-3 text-slate-700 text-xs sm:text-sm">
-                            <div
-                              className={`font-medium whitespace-nowrap ${
-                                !order.driverId || order.driverName === 'Chưa gán'
-                                  ? 'text-amber-600 italic'
-                                  : 'text-slate-800'
-                              }`}
-                            >
-                              {order.driverName || 'Chưa gán'}
-                            </div>
+                            {isClaimed ? (
+                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-50 text-blue-800 border border-blue-200 font-semibold whitespace-nowrap text-xs">
+                                <span className="w-1.5 h-1.5 rounded-full bg-blue-600"></span>
+                                {order.driverName || order.driverId}
+                              </span>
+                            ) : (
+                              <span className="text-amber-600 italic font-medium whitespace-nowrap text-xs">
+                                Chưa gán
+                              </span>
+                            )}
                           </td>
                           <td className="px-4 py-3 text-slate-800 text-xs sm:text-sm">
                             <div className="line-clamp-1 min-w-[130px] font-semibold">{order.customerName}</div>
@@ -1413,19 +1475,77 @@ const ManagerDashboard: React.FC<ManagerDashboardProps> = ({ orders: initialOrde
           </div>
         )}
 
-        {activeTab === 'MAP' && (
-          <div
-            className="max-w-6xl mx-auto w-full p-4"
-            style={{ height: 'calc(100vh - 120px)', paddingBottom: '16px', boxSizing: 'border-box' }}
-          >
+        {activeTab === 'MAP' && (() => {
+          const pinnedMapOrders = filteredOrders.filter(
+            (o) => o.location && !isPlaceholderCoord(o.location.lat, o.location.lng)
+          );
+          const countByStatus = (st: OrderStatus) => pinnedMapOrders.filter((o) => o.status === st).length;
+          const liveDriverCount = liveDrivers.filter((d) => d.lat && d.lng).length;
+
+          return (
             <div
-              id="manager-map"
-              ref={mapContainerRef}
-              className="w-full h-full rounded-xl overflow-hidden border border-gray-200 shadow-inner"
-              style={{ minHeight: '60vh', padding: 0, marginBottom: '16px' }}
-            />
-          </div>
-        )}
+              className="max-w-6xl mx-auto w-full p-4 flex flex-col gap-3"
+              style={{ height: 'calc(100vh - 126px)', minHeight: '540px', boxSizing: 'border-box' }}
+            >
+              {/* Ghi chú ký hiệu bản đồ */}
+              <div className="bg-white px-4 py-2.5 rounded-xl border border-slate-200/80 shadow-sm flex flex-wrap items-center justify-between gap-2.5 text-xs flex-none">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                  <span className="font-bold text-slate-700">Ghi chú ký hiệu:</span>
+                  <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                    <span className="w-5 h-5 rounded-full bg-red-500 border-2 border-white shadow flex items-center justify-center text-white">
+                      <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
+                    </span>
+                    Tài xế đang chạy ({liveDriverCount})
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                    <span className="w-3.5 h-3.5 rounded-full bg-blue-500 border-2 border-white shadow inline-block"></span>
+                    Đang giao ({countByStatus(OrderStatus.DELIVERING)})
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                    <span className="w-3.5 h-3.5 rounded-full bg-purple-500 border-2 border-white shadow inline-block"></span>
+                    Đã đến nơi ({countByStatus(OrderStatus.ARRIVED)})
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                    <span className="w-4 h-4 rounded-full bg-emerald-500 border-2 border-white shadow inline-flex items-center justify-center text-white text-[9px] font-bold">✓</span>
+                    Hoàn tất ({countByStatus(OrderStatus.DELIVERED)})
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                    <span className="w-3.5 h-3.5 rounded-full bg-gray-400 border-2 border-white shadow inline-block"></span>
+                    Đã gán / Chờ giao ({countByStatus(OrderStatus.ASSIGNED)})
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                    <span className="w-4 h-4 rounded-full bg-red-600 border-2 border-white shadow inline-flex items-center justify-center text-white text-[9px] font-bold">✕</span>
+                    Đã hủy ({countByStatus(OrderStatus.CANCELED)})
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <span
+                    className="text-[11px] font-medium text-slate-500 bg-slate-100 px-2.5 py-1 rounded-lg tabular-nums"
+                    title="Các đơn chưa ghim sẵn tọa độ sẽ tự cập nhật vị trí GPS thực tế khi tài xế giao tới nơi"
+                  >
+                    Đã ghim tọa độ: {pinnedMapOrders.length}/{filteredOrders.length} đơn
+                  </span>
+                  <button
+                    type="button"
+                    onClick={fitManagerMapBounds}
+                    className="px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 font-semibold transition-colors whitespace-nowrap"
+                  >
+                    Căn giữa bản đồ
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 w-full rounded-xl overflow-hidden border border-slate-200 shadow-sm relative bg-slate-100">
+                <div
+                  id="manager-map"
+                  ref={mapContainerRef}
+                  style={{ width: '100%', height: '100%', minHeight: '440px' }}
+                />
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Modal Chi tiết & Điều phối đơn hàng */}

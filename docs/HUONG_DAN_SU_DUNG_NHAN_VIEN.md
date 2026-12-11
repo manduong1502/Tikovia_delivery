@@ -128,25 +128,29 @@ Vào mục **`Ví tiền`** ở thanh dưới cùng:
 
 Kế toán mở đường dẫn https://delivery.bonix.site trên máy tính (hoặc máy tính bảng / điện thoại), làm việc trên 5 thẻ chức năng:
 
-### 3.1. Thẻ `Tổng quan` — Kiểm tra doanh thu & đơn hàng trong ngày
-- Chọn lọc theo **`Hôm nay & Đơn tồn`**, **`Hôm qua`**, **`7 ngày`**, **`Tất cả`** hoặc tìm nhanh theo tên khách, mã đơn, tài xế, tuyến.
+### 3.1. Thẻ `Tổng quan` & `Bản đồ` — Kiểm tra doanh thu, đơn hàng & vị trí giao
+- Các đơn **đã được tài xế nhận / gán tài xế** luôn tự động được đẩy lên trên cùng để dễ theo dõi; các đơn *Chưa gán* xếp bên dưới.
+- Chọn lọc theo **`Hôm nay`**, **`Hôm qua`**, **`7 ngày`**, **`Chọn ngày`** *(chọn `Từ ngày` → `Đến ngày`)*, **`Tất cả lịch sử`** hoặc tìm nhanh theo tên khách, SĐT, địa chỉ, mã đơn, tài xế, tuyến.
 - Ô **`Doanh thu thực tế`** hiển thị tổng tiền đã thu kèm dòng tách rõ **`TM: ...đ • CK/QR: ...đ`**.
-- Đơn nào khách trả thiếu sẽ hiện nhãn đỏ **`Thiếu ...đ`** ngay dưới cột Thực nhận; bấm vào dòng đơn để xem chi tiết và ảnh chụp giao hàng.
+- Đơn nào khách trả thiếu sẽ hiện nhãn đỏ **`Thiếu ...đ`** ngay dưới cột Thực nhận; bấm vào dòng đơn để xem chi tiết mặt hàng và ảnh chụp giao hàng.
+- Thẻ **`Bản đồ`** có sẵn thanh **Ghi chú ký hiệu** phân biệt rõ chấm đỏ tia sét (Tài xế đang chạy GPS), chấm xanh dương (Đang giao), chấm tím (Đã đến nơi), chấm xanh lá `✓` (Hoàn tất), chấm xám (Chờ giao) kèm nút **`Căn giữa bản đồ`**.
 - Bấm **`Xuất Excel`** ở góc trên phải để tải bảng tổng hợp mở bằng Excel.
 
-### 3.2. Thẻ `Chốt ca` — Thu tiền mặt từ Tài xế
+### 3.2. Thẻ `Chốt ca` — Đối chiếu từng đơn & Thu tiền mặt từ Tài xế
 1. Số màu đỏ trên chữ **`Chốt ca`** báo số lượng báo cáo tài xế vừa gửi đang chờ thu tiền.
-2. Trên thẻ của từng tài xế thể hiện rõ:
+2. Ngay bên trong mỗi phiếu báo cáo hiển thị **danh sách chi tiết từng đơn hàng trong ca** (mã đơn, tên khách, mặt hàng, số tiền thu, hình thức Tiền mặt hay CK/QR). Kế toán **bấm trực tiếp vào bất kỳ đơn nào** để bật cửa sổ xem chi tiết mặt hàng, ảnh hóa đơn và ảnh chụp giao hàng (POD) ngay tại chỗ.
+3. Phần tổng hợp trên thẻ thể hiện rõ:
    - **`Tổng thu hộ`**: Toàn bộ tiền khách đã trả trong ca.
    - **`CK / QR (đã vào tài khoản)`**: Tiền khách chuyển khoản ngân hàng — Kế toán dùng số này đối chiếu sao kê ngân hàng, **không thu tiền mặt khoản này từ tài xế**.
    - **`Tiền mặt tài xế giữ`** trừ đi **`Phí phát sinh đã ứng`** (bấm nút **`Hóa đơn (...)`** để kiểm tra ảnh biên lai phí và ảnh nộp tiền).
    - **`Tiền mặt phải nộp`**: Số tiền mặt thực tế thu từ tay tài xế.
    - *(Nếu tài xế nộp nhiều đợt trong ngày, khung màu cam **`Cần thu thêm đợt này`** sẽ cho biết chính xác số tiền của đợt mới chưa thu).*
-3. **Sau khi đếm đủ tiền mặt thực tế**, bấm nút xanh **`Xác nhận đã nhận ...đ tiền mặt`**.
+4. **Sau khi đếm đủ tiền mặt thực tế**, bấm nút xanh **`Xác nhận đã nhận ...đ tiền mặt`**.
    - *Lưu ý:* Chỉ khi bấm xác nhận, khoản tiền mặt đó mới được cộng vào **Tồn quỹ tiền mặt** ở thẻ *Tổng kết*.
 
-### 3.3. Thẻ `Tổng chi` — Nhập các khoản chi phí trong ngày
-- Nhập **Nội dung chi** và **Số tiền (đ)** (dòng mới tự động thêm bên dưới để nhập nhiều khoản liên tiếp), đính kèm ảnh hóa đơn nếu có → bấm **`Lưu tổng chi`**.
+### 3.3. Thẻ `Chi phí` — Chụp ảnh chứng từ trước khi lên Phiếu chi
+- **Bước 1 (Bắt buộc):** Bấm **`Chụp ảnh chứng từ`** (hoặc **`Chọn ảnh từ máy`**) để đính kèm ảnh hóa đơn / biên lai chi tiêu trước.
+- **Bước 2:** Sau khi có ảnh chứng từ, ô **Nội dung chi** và **Số tiền chi (đ)** sẽ tự động mở khóa để nhập (bấm `+ Thêm phiếu chi khác` nếu muốn lên nhiều phiếu cùng lúc) → bấm **`Lên phiếu chi`**.
 - Nếu nhập nhầm, bấm biểu tượng thùng rác ở danh sách *Lịch sử khoản chi* bên dưới để xóa.
 
 ### 3.4. Thẻ `Tổng kết` — Kiểm quỹ & Chốt sổ cuối ngày

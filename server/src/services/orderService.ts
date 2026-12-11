@@ -579,7 +579,7 @@ export const orderService = {
       SELECT dl.*, u.phone 
       FROM driver_locations dl
       LEFT JOIN users u ON dl.driver_id = u.id
-      WHERE dl.updated_at >= NOW() - INTERVAL '12 hours'
+      WHERE dl.updated_at >= NOW() - INTERVAL '2 hours'
       ORDER BY dl.updated_at DESC
     `);
     return res.rows.map((r) => ({
@@ -1031,7 +1031,51 @@ export const shiftReportService = {
       }
     }
 
-    return res.rows.map((r: any) => mapShiftReportRow(r, derivedById.get(r.id)));
+    // Tải chi tiết các đơn hàng thuộc từng báo cáo chốt ca để Kế toán đối chiếu & bấm xem popup ngay khi duyệt
+    const allReportIds = res.rows.map((r: any) => String(r.id)).filter(Boolean);
+    const allOrderIdsFromJson = Array.from(
+      new Set(
+        res.rows.flatMap((r: any) =>
+          Array.isArray(r.order_ids) ? r.order_ids.map((id: any) => String(id)).filter(Boolean) : []
+        )
+      )
+    );
+    const ordersByShiftId = new Map<string, any[]>();
+    const orderById = new Map<string, any>();
+
+    if (allReportIds.length > 0 || allOrderIdsFromJson.length > 0) {
+      try {
+        const linkedOrdersRes = await query(
+          `SELECT * FROM orders WHERE shift_report_id = ANY($1::text[]) OR id = ANY($2::text[]) ORDER BY created_at ASC`,
+          [allReportIds, allOrderIdsFromJson]
+        );
+        for (const row of linkedOrdersRes.rows) {
+          const mapped = mapOrderToFrontend(row);
+          orderById.set(mapped.id, mapped);
+          if (row.shift_report_id) {
+            const list = ordersByShiftId.get(row.shift_report_id) || [];
+            list.push(mapped);
+            ordersByShiftId.set(row.shift_report_id, list);
+          }
+        }
+      } catch (err) {
+        console.warn('Could not load linked orders for shift reports:', err);
+      }
+    }
+
+    return res.rows.map((r: any) => {
+      const base = mapShiftReportRow(r, derivedById.get(r.id));
+      const mergedMap = new Map<string, any>();
+      (ordersByShiftId.get(r.id) || []).forEach((o) => mergedMap.set(o.id, o));
+      (Array.isArray(base.orderIds) ? base.orderIds : []).forEach((oid: string) => {
+        const found = orderById.get(String(oid));
+        if (found && !mergedMap.has(found.id)) mergedMap.set(found.id, found);
+      });
+      return {
+        ...base,
+        orders: Array.from(mergedMap.values())
+      };
+    });
   },
 
   async getShiftReportsForDriver(driverId: string, username: string) {
@@ -1225,8 +1269,13 @@ export const expenseService = {
           ? Math.round(exp.amount)
           : parseInt(String(exp.amount ?? '').replace(/\D/g, ''), 10) || 0;
       if (!exp.note || !String(exp.note).trim() || amount <= 0) continue;
+      if (!exp.image || !String(exp.image).trim()) {
+        const missingImgErr: any = new Error('Bắt buộc phải chụp hoặc đính kèm ảnh chứng từ trước khi lên phiếu chi');
+        missingImgErr.statusCode = 400;
+        throw missingImgErr;
+      }
       const id = exp.id || `EXP-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-      const storedImg = exp.image ? saveBase64ImageIfPresent(exp.image, 'exp') : '';
+      const storedImg = saveBase64ImageIfPresent(exp.image, 'exp');
 
       const res = await query(
         `

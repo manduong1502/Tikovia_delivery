@@ -125,8 +125,8 @@ const CameraCapture: React.FC<CameraCaptureProps> = ({ onCapture, onCancel }) =>
 
       try {
         if (context) {
-          // Tối ưu hóa: Thu nhỏ ảnh trực tiếp trên canvas gốc để upload nhanh nhất có thể.
-          const MAX_WIDTH = 320;
+          // Độ phân giải HD 960px để chữ & số tiền trên hóa đơn/chứng từ luôn đọc rõ nét mà dung lượng chỉ ~90KB
+          const MAX_WIDTH = 960;
           let targetWidth = video.videoWidth;
           let targetHeight = video.videoHeight;
 
@@ -146,13 +146,13 @@ const CameraCapture: React.FC<CameraCaptureProps> = ({ onCapture, onCancel }) =>
             ? `${currentLoc.lat.toFixed(6)}, ${currentLoc.lng.toFixed(6)} (±${Math.round(currentLoc.accuracy || 0)}m)`
             : "Không có tọa độ";
 
-          const baseFontSize = Math.max(canvas.width * 0.025, 12); // Resize font nhỏ theo màn
-          const lineHeight = baseFontSize * 1.5;
-          const paddingX = 15;
-          const barHeight = lineHeight * 5.5;
+          const baseFontSize = Math.max(Math.round(canvas.width * 0.024), 14);
+          const lineHeight = baseFontSize * 1.45;
+          const paddingX = 16;
+          const barHeight = lineHeight * 5.2;
 
           // Background bar
-          context.fillStyle = 'rgba(0, 0, 0, 0.75)';
+          context.fillStyle = 'rgba(0, 0, 0, 0.72)';
           context.fillRect(0, canvas.height - barHeight, canvas.width, barHeight);
 
           // White text
@@ -161,20 +161,20 @@ const CameraCapture: React.FC<CameraCaptureProps> = ({ onCapture, onCancel }) =>
 
           let cursorY = canvas.height - barHeight + 10;
 
-          context.font = `bold ${baseFontSize}px Arial`;
+          context.font = `bold ${baseFontSize}px sans-serif`;
           context.fillText(timestampStr, paddingX, cursorY);
 
           cursorY += lineHeight;
-          context.font = `${baseFontSize * 0.8}px monospace`;
+          context.font = `${Math.round(baseFontSize * 0.85)}px monospace`;
           context.fillStyle = '#4ade80';
           context.fillText(latLngStr, paddingX, cursorY);
 
           cursorY += lineHeight;
-          context.font = `${baseFontSize * 0.9}px Arial`;
+          context.font = `${Math.round(baseFontSize * 0.9)}px sans-serif`;
           context.fillStyle = 'white';
           wrapText(context, addressStr, paddingX, cursorY, canvas.width - (paddingX * 2), lineHeight);
 
-          const dataUrl = canvas.toDataURL('image/jpeg', 0.5); // Nén mạnh thêm về 50%
+          const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
 
           const stream = video.srcObject as MediaStream;
           stream?.getTracks().forEach(track => track.stop());
@@ -202,9 +202,50 @@ const CameraCapture: React.FC<CameraCaptureProps> = ({ onCapture, onCancel }) =>
     <div className="fixed inset-0 z-50 bg-black flex flex-col">
       <div className="relative flex-1 bg-black overflow-hidden flex items-center justify-center">
         {error ? (
-          <div className="p-6 text-center text-white">
-            <p className="mb-4">{error}</p>
-            <button onClick={onCancel} className="px-6 py-2 bg-white text-black font-bold rounded-full">Quay lại</button>
+          <div className="p-6 text-center text-white max-w-sm space-y-4">
+            <p className="text-sm text-slate-200">{error}</p>
+            <p className="text-xs text-slate-400">
+              Nếu đang dùng máy tính không có Camera, bạn có thể chọn trực tiếp ảnh chụp sẵn từ máy:
+            </p>
+            <div className="flex flex-col gap-2.5">
+              <label className="cursor-pointer px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-full text-sm transition-colors">
+                Chọn ảnh từ máy tính
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = (ev) => {
+                      const raw = ev.target?.result as string;
+                      if (!raw) return;
+                      const img = new Image();
+                      img.src = raw;
+                      img.onload = () => {
+                        const c = document.createElement('canvas');
+                        const MAX_W = 960;
+                        let w = img.width;
+                        let h = img.height;
+                        if (w > MAX_W) {
+                          h = Math.floor(h * (MAX_W / w));
+                          w = MAX_W;
+                        }
+                        c.width = w;
+                        c.height = h;
+                        c.getContext('2d')?.drawImage(img, 0, 0, w, h);
+                        onCapture(c.toDataURL('image/jpeg', 0.78), currentAddress || '', currentLoc);
+                      };
+                    };
+                    reader.readAsDataURL(file);
+                  }}
+                />
+              </label>
+              <button onClick={onCancel} className="px-6 py-2 bg-white/15 hover:bg-white/25 text-white font-semibold rounded-full text-sm transition-colors">
+                Quay lại
+              </button>
+            </div>
           </div>
         ) : (
           <>

@@ -490,9 +490,10 @@ router.post('/expenses', async (req, res) => {
   try {
     const result = await expenseService.saveExpenses(expenses, currentUser(req).fullName || 'Kế Toán');
     res.json(result);
-  } catch (error) {
+  } catch (error: any) {
     console.error('Save expenses error:', error);
-    res.status(500).json({ error: 'Failed to save expenses' });
+    const status = error.statusCode || 500;
+    res.status(status).json({ error: status === 500 ? 'Failed to save expenses' : error.message });
   }
 });
 

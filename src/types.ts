@@ -261,6 +261,46 @@ export const matchesOrderDateFilter = (
   return true;
 };
 
+/** Kiểm tra đơn hàng đã có tài xế nhận / được phân công tài xế hay chưa */
+export const hasAssignedDriver = (order: Pick<Order, 'driverId' | 'driverName'>): boolean => {
+  const id = String(order.driverId ?? '').trim();
+  const name = String(order.driverName ?? '').trim();
+  const validId = Boolean(id && id !== 'unknown' && id !== 'Chưa gán' && id !== '0');
+  const validName = Boolean(name && name !== 'unknown' && name !== 'Chưa gán');
+  return validId || validName;
+};
+
+const DRIVER_STATUS_PRIORITY: Record<string, number> = {
+  [OrderStatus.DELIVERING]: 4,
+  [OrderStatus.ARRIVED]: 3,
+  [OrderStatus.ASSIGNED]: 2,
+  [OrderStatus.DELIVERED]: 1,
+  [OrderStatus.CANCELED]: 0
+};
+
+/**
+ * Sắp xếp bảng Tổng quan (Quản lý & Kế toán):
+ * - Đưa toàn bộ đơn ĐÃ ĐƯỢC TÀI XẾ NHẬN / GÁN TÀI XẾ lên trên cùng (ưu tiên Đang giao -> Đã đến -> Đã nhận chờ giao -> Hoàn tất).
+ * - Các đơn "Chưa gán" xếp phía dưới theo thời gian mới nhất.
+ */
+export const sortOverviewOrders = (list: Order[]): Order[] => {
+  return [...list].sort((a, b) => {
+    const aAssigned = hasAssignedDriver(a) ? 1 : 0;
+    const bAssigned = hasAssignedDriver(b) ? 1 : 0;
+    if (aAssigned !== bAssigned) return bAssigned - aAssigned;
+
+    if (aAssigned === 1) {
+      const pA = DRIVER_STATUS_PRIORITY[a.status] ?? 0;
+      const pB = DRIVER_STATUS_PRIORITY[b.status] ?? 0;
+      if (pA !== pB) return pB - pA;
+    }
+
+    const tA = getOrderBusinessDate(a)?.getTime() ?? 0;
+    const tB = getOrderBusinessDate(b)?.getTime() ?? 0;
+    return tB - tA;
+  });
+};
+
 /** Định dạng ngắn ngày giờ đơn hàng (VD: "05/12/2026 14:30") để dễ tra cứu lịch sử */
 export const formatOrderShortDate = (order: Order): string => {
   const d = getOrderBusinessDate(order);

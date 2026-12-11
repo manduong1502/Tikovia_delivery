@@ -9,6 +9,8 @@ import {
     formatPaymentMethod,
     matchesOrderDateFilter,
     formatOrderShortDate,
+    hasAssignedDriver,
+    sortOverviewOrders,
     summarizeCollections,
     getShiftReportCash,
     getShiftReportBank,
@@ -217,7 +219,7 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
     const filteredOverviewOrders = useMemo(() => {
         const now = new Date();
         const customRange = { from: customFromDate, to: customToDate };
-        return ordersData.filter(o => {
+        const matched = ordersData.filter(o => {
             if (!matchesOrderDateFilter(o, dateFilter, now, customRange)) return false;
             if (searchQuery.trim()) {
                 const q = searchQuery.toLowerCase().trim();
@@ -231,6 +233,8 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
             }
             return true;
         });
+        // Đưa toàn bộ đơn đã có tài xế nhận lên đầu trang Tổng quan để dễ theo dõi
+        return sortOverviewOrders(matched);
     }, [ordersData, dateFilter, customFromDate, customToDate, searchQuery]);
 
     const totalOverviewPages = Math.max(1, Math.ceil(filteredOverviewOrders.length / ACCOUNTANT_PAGE_SIZE));
@@ -239,85 +243,118 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
         [filteredOverviewOrders, tablePage]
     );
 
+    const hasAutoFittedMapRef = useRef(false);
+
+    const fitAccountantMapBounds = () => {
+        const map = mapInstanceRef.current;
+        if (!map) return;
+        try {
+            map.invalidateSize(true);
+            const pts: [number, number][] = [];
+            filteredOverviewOrders.forEach(o => {
+                if (o.location && !isPlaceholderCoord(o.location.lat, o.location.lng)) {
+                    pts.push([o.location.lat, o.location.lng]);
+                }
+            });
+            liveDrivers.forEach(d => {
+                if (d.lat && d.lng) pts.push([d.lat, d.lng]);
+            });
+            if (pts.length > 0) {
+                map.fitBounds(L.latLngBounds(pts), { padding: [50, 50], maxZoom: 16 });
+            } else {
+                map.setView([16.0544, 108.2022], 13);
+            }
+        } catch {}
+    };
+
     useEffect(() => {
-        if (activeTab === 'MAP' && mapContainerRef.current && !mapInstanceRef.current) {
-            const pinnedToday = ordersData.filter(
-                o => isTodayDate(o.createdAt) && o.location && !isPlaceholderCoord(o.location.lat, o.location.lng)
-            );
-            const centerLat = pinnedToday.length > 0 ? pinnedToday[0].location.lat : 16.0544;
-            const centerLng = pinnedToday.length > 0 ? pinnedToday[0].location.lng : 108.2022;
+        if (activeTab !== 'MAP' || !mapContainerRef.current) return;
+        hasAutoFittedMapRef.current = false;
 
-            const map = L.map(mapContainerRef.current).setView([centerLat, centerLng], 13);
-            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-                maxZoom: 19,
-                attribution: '© OpenStreetMap'
-            }).addTo(map);
+        const map = L.map(mapContainerRef.current, { zoomControl: true }).setView([16.0544, 108.2022], 13);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 19,
+            attribution: '© OpenStreetMap'
+        }).addTo(map);
+        mapInstanceRef.current = map;
 
-            setTimeout(() => {
+        const ro = typeof ResizeObserver !== 'undefined'
+            ? new ResizeObserver(() => {
                 try {
-                    map.invalidateSize(true);
-                    if (pinnedToday.length > 0) {
-                        const bounds = L.latLngBounds(pinnedToday.map(o => [o.location.lat, o.location.lng]));
-                        map.fitBounds(bounds, { padding: [50, 50] });
-                    }
-                } catch (e) {
-                    console.warn('fitBounds failed', e);
-                }
-            }, 300);
+                    map.invalidateSize(false);
+                } catch {}
+            })
+            : null;
+        ro?.observe(mapContainerRef.current);
 
-            mapInstanceRef.current = map;
-        }
-
-        if (activeTab === 'MAP' && mapInstanceRef.current) {
-            const map = mapInstanceRef.current;
-            map.eachLayer((layer: any) => {
-                if (layer instanceof L.Marker) map.removeLayer(layer);
-            });
-
-            const markers = L.featureGroup();
-            const todayMapOrders = ordersData.filter(
-                o => isTodayDate(o.createdAt) && o.location && !isPlaceholderCoord(o.location.lat, o.location.lng)
-            );
-            todayMapOrders.forEach((order: Order) => {
-                let color = '#3b82f6';
-                if (order.status === OrderStatus.DELIVERED) color = '#22c55e';
-                if (order.status === OrderStatus.ASSIGNED) color = '#9ca3af';
-                if (order.status === OrderStatus.ARRIVED) color = '#a855f7';
-
-                const markerHtml = `<div style="background-color: ${color}; width: 24px; height: 24px; border-radius: 50%; border: 2px solid white; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 4px rgba(0,0,0,0.3); color: white; font-weight: bold; font-size: 10px;">${order.status === OrderStatus.DELIVERED ? '✓' : ''}</div>`;
-                const icon = L.divIcon({ className: 'custom-pin', html: markerHtml, iconSize: [24, 24], iconAnchor: [12, 12] });
-
-                const marker = L.marker([order.location.lat, order.location.lng], { icon })
-                    .bindPopup(`<b>${order.id}</b><br/>Tài xế: ${order.driverName}<br/>COD: ${(order.orderValue || 0).toLocaleString()}đ`);
-                markers.addLayer(marker);
-            });
-            if (todayMapOrders.length > 0) markers.addTo(map);
-
-            liveDrivers.forEach(driver => {
-                if (driver.lat && driver.lng) {
-                    const driverIcon = L.divIcon({
-                        className: 'driver-live-icon',
-                        html: `<div style="background-color: #ef4444; width: 32px; height: 32px; border-radius: 50%; border: 3px solid white; box-shadow: 0 0 15px rgba(239, 68, 68, 0.6); display: flex; align-items: center; justify-content: center; position: relative;">
-                                <div style="position: absolute; width: 100%; height: 100%; border-radius: 50%; border: 2px solid #ef4444; animation: ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite; opacity: 0.5;"></div>
-                                <svg style="width: 18px; height: 18px; color: white;" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
-                               </div>`,
-                        iconSize: [32, 32],
-                        iconAnchor: [16, 16]
-                    });
-                    L.marker([driver.lat, driver.lng], { icon: driverIcon, zIndexOffset: 1000 })
-                        .bindPopup(`<b>${driver.name}</b><br/>Đang giao: ${driver.orderId || 'Trống'}`)
-                        .addTo(map);
-                }
-            });
-        }
+        const t1 = setTimeout(() => { try { map.invalidateSize(true); } catch {} }, 100);
+        const t2 = setTimeout(() => { try { map.invalidateSize(true); } catch {} }, 450);
 
         return () => {
-            if (activeTab !== 'MAP' && mapInstanceRef.current) {
-                mapInstanceRef.current.remove();
-                mapInstanceRef.current = null;
-            }
+            clearTimeout(t1);
+            clearTimeout(t2);
+            ro?.disconnect();
+            map.remove();
+            mapInstanceRef.current = null;
         };
-    }, [activeTab, ordersData, liveDrivers]);
+    }, [activeTab]);
+
+    useEffect(() => {
+        if (activeTab !== 'MAP' || !mapInstanceRef.current) return;
+        const map = mapInstanceRef.current;
+        map.eachLayer((layer: any) => {
+            if (layer instanceof L.Marker) map.removeLayer(layer);
+        });
+
+        const markers = L.featureGroup();
+        const pinnedOrders = filteredOverviewOrders.filter(
+            o => o.location && !isPlaceholderCoord(o.location.lat, o.location.lng)
+        );
+        pinnedOrders.forEach((order: Order) => {
+            let color = '#3b82f6';
+            let symbol = '';
+            if (order.status === OrderStatus.DELIVERED) {
+                color = '#22c55e';
+                symbol = '✓';
+            } else if (order.status === OrderStatus.ASSIGNED) {
+                color = '#9ca3af';
+            } else if (order.status === OrderStatus.ARRIVED) {
+                color = '#a855f7';
+            } else if (order.status === OrderStatus.CANCELED) {
+                color = '#dc2626';
+                symbol = '✕';
+            }
+
+            const markerHtml = `<div style="background-color: ${color}; width: 24px; height: 24px; border-radius: 50%; border: 2px solid white; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 5px rgba(0,0,0,0.35); color: white; font-weight: bold; font-size: 11px;">${symbol}</div>`;
+            const icon = L.divIcon({ className: 'custom-pin', html: markerHtml, iconSize: [24, 24], iconAnchor: [12, 12] });
+
+            const marker = L.marker([order.location.lat, order.location.lng], { icon })
+                .bindPopup(`<b>${order.id}</b><br/>KH: ${order.customerName}<br/>Tài xế: ${order.driverName || 'Chưa gán'}<br/>COD: ${(order.orderValue || 0).toLocaleString()}đ<br/>Trạng thái: ${statusLabels[order.status]}`);
+            markers.addLayer(marker);
+        });
+        if (pinnedOrders.length > 0) markers.addTo(map);
+
+        liveDrivers.forEach(driver => {
+            if (driver.lat && driver.lng) {
+                const driverIcon = L.divIcon({
+                    className: 'driver-live-icon',
+                    html: `<div style="background-color: #ef4444; width: 34px; height: 34px; border-radius: 50%; border: 3px solid white; box-shadow: 0 0 14px rgba(239, 68, 68, 0.65); display: flex; align-items: center; justify-content: center; position: relative;">
+                            <svg style="width: 18px; height: 18px; color: white;" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+                           </div>`,
+                    iconSize: [34, 34],
+                    iconAnchor: [17, 17]
+                });
+                L.marker([driver.lat, driver.lng], { icon: driverIcon, zIndexOffset: 1000 })
+                    .bindPopup(`<b>${driver.name}</b><br/>Đang giao: ${driver.orderId || 'Trống'}`)
+                    .addTo(map);
+            }
+        });
+
+        if (!hasAutoFittedMapRef.current && (pinnedOrders.length > 0 || liveDrivers.length > 0)) {
+            hasAutoFittedMapRef.current = true;
+            setTimeout(fitAccountantMapBounds, 150);
+        }
+    }, [activeTab, filteredOverviewOrders, liveDrivers]);
 
     // --- TÍNH TOÁN DATA ---
     const overviewCollections = summarizeCollections(filteredOverviewOrders);
@@ -464,44 +501,32 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
         allConfirmed: boolean;
     }>;
 
-    // --- XỬ LÝ NHẬP CHI TIÊU ĐỘNG ---
+    // --- XỬ LÝ NHẬP CHI TIÊU ĐỘNG (BẮT BUỘC CHỤP / TẢI ẢNH XONG MỚI CHO LÊN PHIẾU CHI) ---
     const handleExpenseChange = (index: number, field: keyof ExpenseRow, value: string) => {
         const newRows = [...expenseRows];
-        newRows[index][field] = value;
+        newRows[index] = { ...newRows[index], [field]: value };
         setExpenseRows(newRows);
+    };
 
-        if (index === expenseRows.length - 1 && value !== '') {
-            setExpenseRows([...newRows, { id: Date.now().toString(), note: '', amount: '', image: '' }]);
-        }
+    const handleAddExpenseRow = () => {
+        setExpenseRows(prev => [...prev, { id: `${Date.now()}-${Math.random()}`, note: '', amount: '', image: '' }]);
     };
 
     const handleRemoveExpenseRow = (id: string) => {
-        if (expenseRows.length === 1) return;
+        if (expenseRows.length === 1) {
+            setExpenseRows([{ id: Date.now().toString(), note: '', amount: '', image: '' }]);
+            return;
+        }
         setExpenseRows(expenseRows.filter(r => r.id !== id));
     };
 
-    const handleExpenseImageCapture = async (imageData: string) => {
-        if (activeCameraRow) {
-            const newRows = expenseRows.map(row =>
-                row.id === activeCameraRow ? { ...row, image: imageData } : row
-            );
-            setExpenseRows(newRows);
-        }
-        setActiveCameraRow(null);
-    };
-
-    const handleExpenseFileUpload = (rowId: string, e: React.ChangeEvent<HTMLInputElement>) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        const reader = new FileReader();
-        reader.onload = (ev) => {
-            const raw = ev.target?.result as string;
-            if (!raw) return;
+    const compressExpenseImage = (base64Str: string): Promise<string> =>
+        new Promise((resolve) => {
             const img = new Image();
-            img.src = raw;
+            img.src = base64Str;
             img.onload = () => {
                 const canvas = document.createElement('canvas');
-                const MAX_W = 600;
+                const MAX_W = 800;
                 let w = img.width;
                 let h = img.height;
                 if (w > MAX_W) {
@@ -511,42 +536,81 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                 canvas.width = w;
                 canvas.height = h;
                 canvas.getContext('2d')?.drawImage(img, 0, 0, w, h);
-                const compressed = canvas.toDataURL('image/jpeg', 0.65);
-                setExpenseRows(prev => prev.map(r => (r.id === rowId ? { ...r, image: compressed } : r)));
+                resolve(canvas.toDataURL('image/jpeg', 0.7));
             };
+            img.onerror = () => resolve(base64Str);
+        });
+
+    const handleExpenseImageCapture = async (imageData: string) => {
+        if (activeCameraRow) {
+            const compressed = await compressExpenseImage(imageData);
+            setExpenseRows(prev =>
+                prev.map(row => (row.id === activeCameraRow ? { ...row, image: compressed } : row))
+            );
+        }
+        setActiveCameraRow(null);
+    };
+
+    const handleExpenseFileUpload = (rowId: string, e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = async (ev) => {
+            const raw = ev.target?.result as string;
+            if (!raw) return;
+            const compressed = await compressExpenseImage(raw);
+            setExpenseRows(prev => prev.map(r => (r.id === rowId ? { ...r, image: compressed } : r)));
         };
         reader.readAsDataURL(file);
         e.target.value = '';
     };
 
     const submitExpenses = async () => {
+        const missingImageRow = expenseRows.find(
+            r => !r.image && (r.note.trim() !== '' || (parseInt(String(r.amount).replace(/\D/g, ''), 10) || 0) > 0)
+        );
+        if (missingImageRow) {
+            setExpenseMessage('Bắt buộc phải chụp hoặc tải ảnh chứng từ xong mới được lên phiếu chi!');
+            setTimeout(() => setExpenseMessage(''), 4000);
+            return;
+        }
+
+        const incompleteAfterPhoto = expenseRows.find(
+            r => Boolean(r.image) && (r.note.trim() === '' || (parseInt(String(r.amount).replace(/\D/g, ''), 10) || 0) <= 0)
+        );
+        if (incompleteAfterPhoto) {
+            setExpenseMessage('Đã có ảnh chứng từ — vui lòng nhập đầy đủ Nội dung chi và Số tiền (> 0đ) cho phiếu chi!');
+            setTimeout(() => setExpenseMessage(''), 4000);
+            return;
+        }
+
         const validExpenses = expenseRows.filter(
-            r => r.note.trim() !== '' && (parseInt(String(r.amount).replace(/\D/g, '')) || 0) > 0
+            r => Boolean(r.image) && r.note.trim() !== '' && (parseInt(String(r.amount).replace(/\D/g, ''), 10) || 0) > 0
         );
         if (validExpenses.length === 0) {
-            setExpenseMessage('Vui lòng nhập ít nhất 1 khoản chi hợp lệ');
-            setTimeout(() => setExpenseMessage(''), 3000);
+            setExpenseMessage('Vui lòng chụp ảnh chứng từ trước, sau đó nhập nội dung và số tiền để lên phiếu chi!');
+            setTimeout(() => setExpenseMessage(''), 4000);
             return;
         }
 
         setIsSavingExpense(true);
         try {
             const formattedExpenses = validExpenses.map(e => ({
-                note: e.note,
-                amount: parseInt(String(e.amount).replace(/\D/g, '')) || 0,
+                note: e.note.trim(),
+                amount: parseInt(String(e.amount).replace(/\D/g, ''), 10) || 0,
                 image: e.image,
                 timestamp: new Date().toLocaleString('vi-VN')
             }));
 
             await saveExpenses(formattedExpenses, currentUser?.fullName || 'Kế toán');
-            setExpenseMessage('Lưu khoản chi thành công!');
+            setExpenseMessage('Lên phiếu chi thành công!');
             setExpenseRows([{ id: Date.now().toString(), note: '', amount: '', image: '' }]);
             await fetchAccountingData();
         } catch (error: any) {
-            setExpenseMessage(error?.message || 'Lỗi khi lưu. Vui lòng thử lại.');
+            setExpenseMessage(error?.message || 'Lỗi khi lưu phiếu chi. Vui lòng thử lại.');
         } finally {
             setIsSavingExpense(false);
-            setTimeout(() => setExpenseMessage(''), 3000);
+            setTimeout(() => setExpenseMessage(''), 3500);
         }
     };
 
@@ -727,8 +791,19 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                         </div>
 
                         <div className="bg-white rounded-xl border border-slate-200/80 overflow-hidden">
-                            <div className="px-4 py-3 border-b border-slate-200/80 font-semibold text-slate-800 bg-slate-50/70 flex justify-between items-center">
-                                <span className="text-sm tabular-nums">Danh sách đơn hàng ({filteredOverviewOrders.length})</span>
+                            <div className="px-4 py-3 border-b border-slate-200/80 font-semibold text-slate-800 bg-slate-50/70 flex flex-wrap justify-between items-center gap-2">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-sm tabular-nums">Danh sách đơn hàng ({filteredOverviewOrders.length})</span>
+                                    {(() => {
+                                        const claimedCnt = filteredOverviewOrders.filter(o => hasAssignedDriver(o)).length;
+                                        const unassignedCnt = filteredOverviewOrders.length - claimedCnt;
+                                        return (
+                                            <span className="text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200 px-2.5 py-0.5 rounded-full tabular-nums">
+                                                Đã nhận: {claimedCnt} • Chưa gán: {unassignedCnt}
+                                            </span>
+                                        );
+                                    })()}
+                                </div>
                                 <span className={`text-xs font-medium ${isRefreshing ? 'text-blue-600' : 'text-slate-400'}`}>Cập nhật tự động</span>
                             </div>
                             <div className="overflow-x-auto">
@@ -747,14 +822,28 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                         {pagedOverviewOrders.map((order) => {
                                             const actualCOD = getOrderActualCOD(order);
                                             const shortDate = formatOrderShortDate(order);
+                                            const isClaimed = hasAssignedDriver(order);
 
                                             return (
-                                                <tr key={order.id} onClick={() => setSelectedOrder(order)} className="hover:bg-blue-50/50 cursor-pointer transition-colors">
+                                                <tr
+                                                    key={order.id}
+                                                    onClick={() => setSelectedOrder(order)}
+                                                    className={`hover:bg-blue-50/60 cursor-pointer transition-colors ${isClaimed ? 'bg-blue-50/25' : ''}`}
+                                                >
                                                     <td className="px-4 py-3 font-semibold text-blue-600 whitespace-nowrap text-xs sm:text-sm">
                                                         <div>{order.routeId || order.id}</div>
                                                         {shortDate && <div className="text-[11px] font-normal text-slate-400 tabular-nums mt-0.5">{shortDate}</div>}
                                                     </td>
-                                                    <td className="px-4 py-3 text-slate-700 text-xs sm:text-sm"><div className="font-medium whitespace-nowrap">{order.driverName || 'Chưa gán'}</div></td>
+                                                    <td className="px-4 py-3 text-slate-700 text-xs sm:text-sm">
+                                                        {isClaimed ? (
+                                                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-50 text-blue-800 border border-blue-200 font-semibold whitespace-nowrap text-xs">
+                                                                <span className="w-1.5 h-1.5 rounded-full bg-blue-600"></span>
+                                                                {order.driverName || order.driverId}
+                                                            </span>
+                                                        ) : (
+                                                            <span className="text-amber-600 italic font-medium whitespace-nowrap text-xs">Chưa gán</span>
+                                                        )}
+                                                    </td>
                                                     <td className="px-4 py-3 font-semibold text-slate-800 text-xs sm:text-sm">
                                                         <div className="line-clamp-1 min-w-[130px]">{order.customerName}</div>
                                                         {order.customerPhone && <div className="text-xs font-normal text-slate-500 tabular-nums mt-0.5">{order.customerPhone}</div>}
@@ -822,11 +911,77 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                     </div>
                 )}
 
-                {activeTab === 'MAP' && (
-                    <div className="max-w-6xl mx-auto w-full p-4 h-[calc(100vh-140px)]">
-                        <div id="accountant-map" ref={mapContainerRef} className="w-full h-full rounded-xl overflow-hidden border border-slate-200 z-0" style={{ minHeight: '60vh' }} />
-                    </div>
-                )}
+                {activeTab === 'MAP' && (() => {
+                    const pinnedMapOrders = filteredOverviewOrders.filter(
+                        o => o.location && !isPlaceholderCoord(o.location.lat, o.location.lng)
+                    );
+                    const countByStatus = (st: OrderStatus) => pinnedMapOrders.filter(o => o.status === st).length;
+                    const liveDriverCount = liveDrivers.filter(d => d.lat && d.lng).length;
+
+                    return (
+                        <div
+                            className="max-w-6xl mx-auto w-full p-4 flex flex-col gap-3"
+                            style={{ height: 'calc(100vh - 132px)', minHeight: '540px', boxSizing: 'border-box' }}
+                        >
+                            {/* Ghi chú ký hiệu bản đồ */}
+                            <div className="bg-white px-4 py-2.5 rounded-xl border border-slate-200/80 shadow-sm flex flex-wrap items-center justify-between gap-2.5 text-xs flex-none">
+                                <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                                    <span className="font-bold text-slate-700">Ghi chú ký hiệu:</span>
+                                    <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                                        <span className="w-5 h-5 rounded-full bg-red-500 border-2 border-white shadow flex items-center justify-center text-white">
+                                            <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
+                                        </span>
+                                        Tài xế đang chạy ({liveDriverCount})
+                                    </span>
+                                    <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                                        <span className="w-3.5 h-3.5 rounded-full bg-blue-500 border-2 border-white shadow inline-block"></span>
+                                        Đang giao ({countByStatus(OrderStatus.DELIVERING)})
+                                    </span>
+                                    <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                                        <span className="w-3.5 h-3.5 rounded-full bg-purple-500 border-2 border-white shadow inline-block"></span>
+                                        Đã đến nơi ({countByStatus(OrderStatus.ARRIVED)})
+                                    </span>
+                                    <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                                        <span className="w-4 h-4 rounded-full bg-emerald-500 border-2 border-white shadow inline-flex items-center justify-center text-white text-[9px] font-bold">✓</span>
+                                        Hoàn tất ({countByStatus(OrderStatus.DELIVERED)})
+                                    </span>
+                                    <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                                        <span className="w-3.5 h-3.5 rounded-full bg-gray-400 border-2 border-white shadow inline-block"></span>
+                                        Đã gán / Chờ giao ({countByStatus(OrderStatus.ASSIGNED)})
+                                    </span>
+                                    <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                                        <span className="w-4 h-4 rounded-full bg-red-600 border-2 border-white shadow inline-flex items-center justify-center text-white text-[9px] font-bold">✕</span>
+                                        Đã hủy ({countByStatus(OrderStatus.CANCELED)})
+                                    </span>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                    <span
+                                        className="text-[11px] font-medium text-slate-500 bg-slate-100 px-2.5 py-1 rounded-lg tabular-nums"
+                                        title="Các đơn chưa ghim sẵn tọa độ sẽ tự cập nhật vị trí GPS thực tế khi tài xế giao tới nơi"
+                                    >
+                                        Đã ghim tọa độ: {pinnedMapOrders.length}/{filteredOverviewOrders.length} đơn
+                                    </span>
+                                    <button
+                                        type="button"
+                                        onClick={fitAccountantMapBounds}
+                                        className="px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 font-semibold transition-colors whitespace-nowrap"
+                                    >
+                                        Căn giữa bản đồ
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div className="flex-1 w-full rounded-xl overflow-hidden border border-slate-200 shadow-sm relative bg-slate-100">
+                                <div
+                                    id="accountant-map"
+                                    ref={mapContainerRef}
+                                    style={{ width: '100%', height: '100%', minHeight: '440px' }}
+                                />
+                            </div>
+                        </div>
+                    );
+                })()}
 
                 {activeTab === 'SHIFT_REPORTS' && (
                     <div className="max-w-3xl mx-auto w-full p-4 space-y-4 tabular-nums">
@@ -905,7 +1060,7 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                             )}
                                         </div>
 
-                                        <div className="mb-4 space-y-2">
+                                        <div className="mb-4 space-y-3">
                                             {group.reports.map((r: any, rIdx: number) => {
                                                 const confirmedThis = isReportConfirmed(r);
                                                 const statusBadge = confirmedThis ? (
@@ -919,47 +1074,148 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                                             TM {Number(cash).toLocaleString()} • CK/QR {Number(bank).toLocaleString()}
                                                         </span>
                                                     ) : null;
-                                                if (r.routeBreakdown && Array.isArray(r.routeBreakdown) && r.routeBreakdown.length > 0) {
-                                                    return r.routeBreakdown.map((bDown: any, bIdx: number) => (
-                                                        <div key={`${rIdx}-${bIdx}`} className="flex justify-between items-center bg-slate-50 px-3 py-2.5 rounded-xl border border-slate-100">
-                                                            <div className="flex items-center gap-2">
-                                                                <span className="w-2 h-2 bg-emerald-500 rounded-full shrink-0"></span>
-                                                                <div>
-                                                                    <div className="flex items-center gap-1.5 flex-wrap">
-                                                                        <span className="font-semibold text-slate-700 text-[13px]">{bDown.routeName || `Báo cáo tuyến ${bIdx + 1}`}</span>
-                                                                        {bDown.count ? <span className="text-[11px] text-slate-500">({bDown.count} đơn)</span> : null}
-                                                                        {statusBadge}
-                                                                    </div>
-                                                                    <span className="text-[11px] text-slate-400">{r.timestamp}</span>
-                                                                </div>
-                                                            </div>
-                                                            <div>
-                                                                <span className="font-bold text-blue-600 block text-right">{(Number(bDown.cod) || 0).toLocaleString()}đ</span>
-                                                                {renderSplit(bDown.cash, bDown.bank)}
-                                                            </div>
-                                                        </div>
-                                                    ));
-                                                } else {
-                                                    const routeName = (r.shiftName || '').replace('Nộp tuyến:', '').trim();
-                                                    return (
-                                                        <div key={rIdx} className="flex justify-between items-center bg-slate-50 px-3 py-2.5 rounded-xl border border-slate-100">
-                                                            <div className="flex items-center gap-2">
-                                                                <span className="w-2 h-2 bg-blue-500 rounded-full shrink-0"></span>
-                                                                <div>
-                                                                    <div className="flex items-center gap-1.5">
-                                                                        <span className="font-semibold text-slate-700 text-[13px]">{routeName || `Báo cáo tuyến ${rIdx + 1}`}</span>
-                                                                        {statusBadge}
-                                                                    </div>
-                                                                    <span className="text-[11px] text-slate-400">{r.timestamp}</span>
-                                                                </div>
-                                                            </div>
-                                                            <div>
-                                                                <span className="font-bold text-blue-600 block text-right">{(Number(r.totalCOD) || 0).toLocaleString()}đ</span>
-                                                                {renderSplit(getShiftReportCash(r), getShiftReportBank(r))}
-                                                            </div>
-                                                        </div>
-                                                    );
+
+                                                // Lấy danh sách đơn chi tiết thuộc báo cáo chốt ca này (ưu tiên r.orders từ API, dự phòng tra từ ordersData)
+                                                const reportOrdersMap = new Map<string, Order>();
+                                                if (Array.isArray(r.orders)) {
+                                                    r.orders.forEach((o: Order) => {
+                                                        if (o && o.id) reportOrdersMap.set(o.id, o);
+                                                    });
                                                 }
+                                                if (Array.isArray(r.orderIds)) {
+                                                    r.orderIds.forEach((oid: string) => {
+                                                        if (!reportOrdersMap.has(oid)) {
+                                                            const found = ordersData.find((x) => x.id === oid);
+                                                            if (found) reportOrdersMap.set(found.id, found);
+                                                        }
+                                                    });
+                                                }
+                                                ordersData.forEach((x) => {
+                                                    if (x.shiftReportId && x.shiftReportId === r.id && !reportOrdersMap.has(x.id)) {
+                                                        reportOrdersMap.set(x.id, x);
+                                                    }
+                                                });
+                                                const reportOrders = Array.from(reportOrdersMap.values());
+
+                                                return (
+                                                    <div key={r.id || rIdx} className="bg-slate-50/90 rounded-xl border border-slate-200/80 overflow-hidden">
+                                                        <div className="p-3 space-y-2">
+                                                            {r.routeBreakdown && Array.isArray(r.routeBreakdown) && r.routeBreakdown.length > 0 ? (
+                                                                r.routeBreakdown.map((bDown: any, bIdx: number) => (
+                                                                    <div key={`${rIdx}-${bIdx}`} className="flex justify-between items-center">
+                                                                        <div className="flex items-center gap-2">
+                                                                            <span className="w-2 h-2 bg-emerald-500 rounded-full shrink-0"></span>
+                                                                            <div>
+                                                                                <div className="flex items-center gap-1.5 flex-wrap">
+                                                                                    <span className="font-semibold text-slate-800 text-[13px]">{bDown.routeName || `Báo cáo tuyến ${bIdx + 1}`}</span>
+                                                                                    {bDown.count ? <span className="text-[11px] text-slate-500">({bDown.count} đơn)</span> : null}
+                                                                                    {bIdx === 0 && statusBadge}
+                                                                                </div>
+                                                                                {bIdx === 0 && <span className="text-[11px] text-slate-400">{r.timestamp}</span>}
+                                                                            </div>
+                                                                        </div>
+                                                                        <div>
+                                                                            <span className="font-bold text-blue-600 block text-right">{(Number(bDown.cod) || 0).toLocaleString()}đ</span>
+                                                                            {renderSplit(bDown.cash, bDown.bank)}
+                                                                        </div>
+                                                                    </div>
+                                                                ))
+                                                            ) : (
+                                                                <div className="flex justify-between items-center">
+                                                                    <div className="flex items-center gap-2">
+                                                                        <span className="w-2 h-2 bg-blue-500 rounded-full shrink-0"></span>
+                                                                        <div>
+                                                                            <div className="flex items-center gap-1.5">
+                                                                                <span className="font-semibold text-slate-800 text-[13px]">{(r.shiftName || '').replace('Nộp tuyến:', '').trim() || `Báo cáo tuyến ${rIdx + 1}`}</span>
+                                                                                {statusBadge}
+                                                                            </div>
+                                                                            <span className="text-[11px] text-slate-400">{r.timestamp}</span>
+                                                                        </div>
+                                                                    </div>
+                                                                    <div>
+                                                                        <span className="font-bold text-blue-600 block text-right">{(Number(r.totalCOD) || 0).toLocaleString()}đ</span>
+                                                                        {renderSplit(getShiftReportCash(r), getShiftReportBank(r))}
+                                                                    </div>
+                                                                </div>
+                                                            )}
+                                                        </div>
+
+                                                        {/* Danh sách chi tiết các đơn hàng trong ca — bấm vào để mở popup xem chi tiết */}
+                                                        {reportOrders.length > 0 && (
+                                                            <div className="border-t border-slate-200/80 bg-white divide-y divide-slate-100">
+                                                                <div className="px-3 py-1.5 bg-slate-100/70 flex items-center justify-between text-[11px] font-semibold text-slate-500">
+                                                                    <span>Chi tiết đơn hàng trong báo cáo ({reportOrders.length} đơn)</span>
+                                                                    <span className="text-blue-600">Bấm vào đơn để xem chi tiết</span>
+                                                                </div>
+                                                                {reportOrders.map((ord) => {
+                                                                    const actualCOD = getOrderActualCOD(ord);
+                                                                    const payLabel = formatPaymentMethod(ord.paymentMethod || ord.codTransaction?.method);
+                                                                    const isBank = payLabel !== 'Tiền mặt';
+                                                                    const shortage =
+                                                                        actualCOD !== null && actualCOD < (ord.orderValue || 0)
+                                                                            ? (ord.orderValue || 0) - actualCOD
+                                                                            : 0;
+                                                                    return (
+                                                                        <button
+                                                                            key={ord.id}
+                                                                            type="button"
+                                                                            onClick={() => setSelectedOrder(ord)}
+                                                                            className="w-full text-left px-3 py-2.5 hover:bg-blue-50/60 transition-colors flex items-center justify-between gap-3 group"
+                                                                        >
+                                                                            <div className="min-w-0 flex-1">
+                                                                                <div className="flex items-center gap-1.5 flex-wrap">
+                                                                                    <span className="text-[11px] font-mono font-semibold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-100">
+                                                                                        {ord.id}
+                                                                                    </span>
+                                                                                    {ord.routeId && (
+                                                                                        <span className="text-[11px] font-medium text-slate-500">
+                                                                                            • {ord.routeId}
+                                                                                        </span>
+                                                                                    )}
+                                                                                    <span className="font-semibold text-slate-800 text-xs sm:text-[13px] truncate">
+                                                                                        {ord.customerName}
+                                                                                    </span>
+                                                                                </div>
+                                                                                <div className="text-[11px] text-slate-500 line-clamp-1 mt-0.5">
+                                                                                    {ord.customerPhone ? `${ord.customerPhone} • ` : ''}
+                                                                                    {ord.items && ord.items.length > 0
+                                                                                        ? ord.items.join(', ')
+                                                                                        : ord.address || 'Không có mô tả mặt hàng'}
+                                                                                </div>
+                                                                            </div>
+                                                                            <div className="text-right shrink-0 flex items-center gap-2">
+                                                                                <div>
+                                                                                    <div className="font-bold text-emerald-600 text-xs sm:text-[13px]">
+                                                                                        {(actualCOD ?? ord.orderValue ?? 0).toLocaleString()}đ
+                                                                                    </div>
+                                                                                    <div className="flex items-center justify-end gap-1 mt-0.5">
+                                                                                        <span
+                                                                                            className={`text-[10px] px-1.5 py-0.5 rounded font-semibold border ${
+                                                                                                isBank
+                                                                                                    ? 'bg-blue-50 text-blue-700 border-blue-200'
+                                                                                                    : 'bg-slate-100 text-slate-600 border-slate-200'
+                                                                                            }`}
+                                                                                        >
+                                                                                            {payLabel}
+                                                                                        </span>
+                                                                                        {shortage > 0 && (
+                                                                                            <span className="text-[10px] px-1.5 py-0.5 rounded font-semibold bg-red-50 text-red-600 border border-red-200">
+                                                                                                Thiếu {shortage.toLocaleString()}đ
+                                                                                            </span>
+                                                                                        )}
+                                                                                    </div>
+                                                                                </div>
+                                                                                <svg className="w-4 h-4 text-slate-400 group-hover:text-blue-600 transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
+                                                                                </svg>
+                                                                            </div>
+                                                                        </button>
+                                                                    );
+                                                                })}
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                );
                                             })}
                                         </div>
 
@@ -1035,108 +1291,198 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                     </div>
                 )}
 
-                {activeTab === 'EXPENSES' && (
-                    <div className="max-w-3xl mx-auto w-full p-4 space-y-4 tabular-nums">
-                        <div className="flex justify-between items-center">
-                            <h2 className="font-bold text-slate-900 text-base">Kê khai khoản chi</h2>
-                        </div>
+                {activeTab === 'EXPENSES' && (() => {
+                    const readyRows = expenseRows.filter(
+                        r => Boolean(r.image) && r.note.trim() !== '' && (parseInt(String(r.amount).replace(/\D/g, ''), 10) || 0) > 0
+                    );
+                    const hasIncompletePhotoRow = expenseRows.some(
+                        r => Boolean(r.image) && (r.note.trim() === '' || (parseInt(String(r.amount).replace(/\D/g, ''), 10) || 0) <= 0)
+                    );
+                    const canSubmitVoucher = readyRows.length > 0 && !hasIncompletePhotoRow && !isSavingExpense;
+                    const totalExpense = expenseRows.reduce(
+                        (sum, row) => sum + (row.image ? parseInt(String(row.amount).replace(/\D/g, ''), 10) || 0 : 0),
+                        0
+                    );
 
-                        <div className="bg-white rounded-xl border border-slate-200/80 overflow-hidden">
-                            <div className="grid grid-cols-12 gap-2 bg-slate-50 p-3 border-b border-slate-200/80 text-xs font-semibold text-slate-500">
-                                <div className="col-span-6">Nội dung chi</div>
-                                <div className="col-span-4 text-right">Số tiền (đ)</div>
-                                <div className="col-span-2 text-center">Ảnh</div>
+                    return (
+                        <div className="max-w-3xl mx-auto w-full p-4 space-y-4 tabular-nums">
+                            <div className="flex flex-wrap justify-between items-center gap-2">
+                                <div>
+                                    <h2 className="font-bold text-slate-900 text-base">Lập phiếu chi tiêu</h2>
+                                    <p className="text-xs text-slate-500 mt-0.5">
+                                        Quy định: Chụp hoặc tải ảnh hóa đơn / chứng từ trước, sau đó mới điền thông tin lên phiếu chi.
+                                    </p>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={handleAddExpenseRow}
+                                    className="px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-semibold transition-colors"
+                                >
+                                    + Thêm phiếu chi khác
+                                </button>
                             </div>
 
-                            <div className="divide-y divide-gray-100 p-2">
-                                {expenseRows.map((row, index) => (
-                                    <div key={row.id} className="grid grid-cols-12 gap-2 items-center py-2 relative group">
-                                        <div className="col-span-6">
-                                            <input
-                                                type="text"
-                                                placeholder="VD: Đổ xăng, phí cầu đường..."
-                                                value={row.note}
-                                                onChange={(e) => handleExpenseChange(index, 'note', e.target.value)}
-                                                className="w-full text-sm p-2 border border-transparent hover:border-gray-200 focus:border-blue-500 focus:bg-blue-50/30 rounded-lg outline-none transition-all"
-                                            />
-                                        </div>
-                                        <div className="col-span-4">
-                                            <input
-                                                type="text"
-                                                inputMode="numeric"
-                                                placeholder="0"
-                                                value={row.amount}
-                                                onChange={(e) => {
-                                                    const raw = e.target.value.replace(/\D/g, '');
-                                                    handleExpenseChange(index, 'amount', raw ? parseInt(raw, 10).toLocaleString('en-US') : '');
-                                                }}
-                                                className="w-full text-sm tabular-nums font-bold text-right p-2 border border-transparent hover:border-slate-200 focus:border-blue-500 focus:bg-blue-50/30 rounded-lg outline-none transition-all text-red-600"
-                                            />
-                                        </div>
-                                        <div className="col-span-2 flex justify-center items-center gap-1">
-                                            <label
-                                                className={`cursor-pointer p-1.5 rounded-lg transition-all border ${row.image ? 'bg-green-50 border-green-200 text-green-600' : 'bg-gray-50 border-gray-200 text-gray-500 hover:bg-gray-100 hover:text-blue-600'}`}
-                                                title="Tải ảnh hóa đơn từ máy tính"
-                                            >
-                                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" /></svg>
-                                                <input
-                                                    type="file"
-                                                    accept="image/*"
-                                                    className="hidden"
-                                                    onChange={(e) => handleExpenseFileUpload(row.id, e)}
-                                                />
-                                            </label>
-                                            <button
-                                                type="button"
-                                                onClick={() => setActiveCameraRow(row.id)}
-                                                className={`p-1.5 rounded-lg transition-all border ${row.image ? 'bg-green-50 border-green-200 text-green-600' : 'bg-gray-50 border-gray-200 text-gray-400 hover:bg-gray-100 hover:text-blue-500'}`}
-                                                title="Chụp ảnh bằng Camera"
-                                            >
-                                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 13a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
-                                            </button>
+                            <div className="space-y-3">
+                                {expenseRows.map((row, index) => {
+                                    const hasPhoto = Boolean(row.image);
+                                    return (
+                                        <div
+                                            key={row.id}
+                                            className={`bg-white rounded-xl border p-4 shadow-sm transition-colors ${
+                                                hasPhoto ? 'border-emerald-200' : 'border-slate-200/90'
+                                            }`}
+                                        >
+                                            <div className="flex items-center justify-between mb-3">
+                                                <div className="flex items-center gap-2">
+                                                    <span className="text-xs font-bold text-slate-700">
+                                                        Phiếu chi #{index + 1}
+                                                    </span>
+                                                    {hasPhoto ? (
+                                                        <span className="text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-md">
+                                                            Đã có ảnh chứng từ — Mời nhập thông tin chi
+                                                        </span>
+                                                    ) : (
+                                                        <span className="text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200 px-2 py-0.5 rounded-md">
+                                                            Bước 1: Cần chụp ảnh chứng từ trước
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                {(expenseRows.length > 1 || hasPhoto || row.note || row.amount) && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleRemoveExpenseRow(row.id)}
+                                                        className="text-xs font-semibold text-red-500 hover:text-red-700 px-2 py-1 rounded hover:bg-red-50 transition-colors"
+                                                    >
+                                                        Hủy phiếu này
+                                                    </button>
+                                                )}
+                                            </div>
 
-                                            {expenseRows.length > 1 && index !== expenseRows.length - 1 && (
-                                                <button onClick={() => handleRemoveExpenseRow(row.id)} className="absolute -left-2 bg-red-500 text-white rounded-full p-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                                                    <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M20 12H4" /></svg>
-                                                </button>
+                                            {/* Bước 1: Chụp ảnh hoặc tải ảnh chứng từ */}
+                                            {!hasPhoto ? (
+                                                <div className="bg-slate-50 border border-dashed border-slate-300 rounded-xl p-4 text-center space-y-3 mb-3">
+                                                    <p className="text-xs text-slate-600 font-medium">
+                                                        Vui lòng chụp ảnh hóa đơn / chứng từ chi tiêu để mở khóa phiếu chi
+                                                    </p>
+                                                    <div className="flex flex-wrap justify-center gap-2.5">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setActiveCameraRow(row.id)}
+                                                            className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow-sm flex items-center gap-2 active:scale-95 transition-all"
+                                                        >
+                                                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 13a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
+                                                            Chụp ảnh chứng từ
+                                                        </button>
+                                                        <label className="cursor-pointer px-4 py-2.5 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors">
+                                                            <svg className="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" /></svg>
+                                                            Chọn ảnh từ máy
+                                                            <input
+                                                                type="file"
+                                                                accept="image/*"
+                                                                className="hidden"
+                                                                onChange={(e) => handleExpenseFileUpload(row.id, e)}
+                                                            />
+                                                        </label>
+                                                    </div>
+                                                </div>
+                                            ) : (
+                                                <div className="flex items-center justify-between gap-3 bg-emerald-50/50 border border-emerald-200/80 rounded-xl p-2.5 mb-3">
+                                                    <div className="flex items-center gap-3">
+                                                        <img
+                                                            src={getDirectDriveUrl(row.image)}
+                                                            alt="Ảnh chứng từ"
+                                                            onClick={() => { setPreviewImages([row.image]); setCurrentPreviewIndex(0); }}
+                                                            className="w-14 h-14 object-cover rounded-lg border border-emerald-300 cursor-zoom-in shrink-0 bg-slate-900"
+                                                        />
+                                                        <div className="text-xs">
+                                                            <div className="font-bold text-emerald-800">Đã đính kèm ảnh chứng từ</div>
+                                                            <div className="text-slate-500">Bấm vào ảnh để phóng to kiểm tra</div>
+                                                        </div>
+                                                    </div>
+                                                    <div className="flex items-center gap-1.5 shrink-0">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setActiveCameraRow(row.id)}
+                                                            className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-semibold"
+                                                        >
+                                                            Chụp lại
+                                                        </button>
+                                                        <label className="cursor-pointer px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-semibold">
+                                                            Đổi ảnh
+                                                            <input
+                                                                type="file"
+                                                                accept="image/*"
+                                                                className="hidden"
+                                                                onChange={(e) => handleExpenseFileUpload(row.id, e)}
+                                                            />
+                                                        </label>
+                                                    </div>
+                                                </div>
                                             )}
+
+                                            {/* Bước 2: Nhập nội dung & số tiền (chỉ mở khóa sau khi đã có ảnh) */}
+                                            <div className={`grid grid-cols-1 sm:grid-cols-12 gap-3 ${!hasPhoto ? 'opacity-50 pointer-events-none select-none' : ''}`}>
+                                                <div className="sm:col-span-7">
+                                                    <label className="block text-xs font-semibold text-slate-600 mb-1">Nội dung chi</label>
+                                                    <input
+                                                        type="text"
+                                                        disabled={!hasPhoto}
+                                                        placeholder={hasPhoto ? 'VD: Mua đá kho, đổ xăng, văn phòng phẩm...' : 'Chụp ảnh chứng từ trước khi nhập...'}
+                                                        value={row.note}
+                                                        onChange={(e) => handleExpenseChange(index, 'note', e.target.value)}
+                                                        className="w-full text-sm px-3 py-2.5 border border-slate-200 rounded-lg outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 bg-white disabled:bg-slate-100"
+                                                    />
+                                                </div>
+                                                <div className="sm:col-span-5">
+                                                    <label className="block text-xs font-semibold text-slate-600 mb-1">Số tiền chi (đ)</label>
+                                                    <input
+                                                        type="text"
+                                                        inputMode="numeric"
+                                                        disabled={!hasPhoto}
+                                                        placeholder={hasPhoto ? 'Nhập số tiền...' : '0'}
+                                                        value={row.amount}
+                                                        onChange={(e) => {
+                                                            const raw = e.target.value.replace(/\D/g, '');
+                                                            handleExpenseChange(index, 'amount', raw ? parseInt(raw, 10).toLocaleString('en-US') : '');
+                                                        }}
+                                                        className="w-full text-sm tabular-nums font-bold text-right px-3 py-2.5 border border-slate-200 rounded-lg outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 text-red-600 bg-white disabled:bg-slate-100"
+                                                    />
+                                                </div>
+                                            </div>
                                         </div>
-                                    </div>
-                                ))}
+                                    );
+                                })}
                             </div>
 
-                            {(() => {
-                                const totalExpense = expenseRows.reduce((sum, row) => {
-                                    return sum + (parseInt(String(row.amount).replace(/\D/g, '')) || 0);
-                                }, 0);
-                                return totalExpense > 0 ? (
-                                    <div className="grid grid-cols-12 gap-2 items-center px-3 py-3 bg-red-50 border-t border-red-200">
-                                        <div className="col-span-6 font-bold text-red-700 text-sm">Tổng cộng</div>
-                                        <div className="col-span-4 text-right tabular-nums font-bold text-red-600 text-base">{totalExpense.toLocaleString()} đ</div>
-                                        <div className="col-span-2"></div>
-                                    </div>
-                                ) : null;
-                            })()}
-                        </div>
-
-                        {expenseMessage && (
-                            <div className={`text-sm font-semibold text-center py-2.5 rounded-xl border ${expenseMessage.includes('thành công') ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-red-50 text-red-600 border-red-200'}`}>
-                                {expenseMessage}
-                            </div>
-                        )}
-
-                        <button
-                            onClick={submitExpenses}
-                            disabled={isSavingExpense}
-                            className={`w-full py-3.5 rounded-xl text-white font-bold text-base shadow-sm active:scale-[0.99] transition-all flex items-center justify-center gap-2 mt-4
-                                ${isSavingExpense ? 'bg-slate-400' : 'bg-red-600 hover:bg-red-700'}`}
-                        >
-                            {isSavingExpense ? (
-                                <><div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin"></div> Đang xử lý...</>
-                            ) : (
-                                <><svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4" /></svg> Lưu tổng chi</>
+                            {totalExpense > 0 && (
+                                <div className="flex justify-between items-center px-4 py-3 bg-red-50 rounded-xl border border-red-200">
+                                    <span className="font-bold text-red-800 text-sm">Tổng tiền lên phiếu chi ({readyRows.length} phiếu)</span>
+                                    <span className="tabular-nums font-bold text-red-600 text-lg">{totalExpense.toLocaleString()} đ</span>
+                                </div>
                             )}
-                        </button>
+
+                            {expenseMessage && (
+                                <div className={`text-sm font-semibold text-center py-2.5 px-3 rounded-xl border ${expenseMessage.includes('thành công') ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-red-50 text-red-600 border-red-200'}`}>
+                                    {expenseMessage}
+                                </div>
+                            )}
+
+                            <button
+                                onClick={submitExpenses}
+                                disabled={!canSubmitVoucher}
+                                className={`w-full py-3.5 rounded-xl text-white font-bold text-base shadow-sm transition-all flex items-center justify-center gap-2 mt-2
+                                    ${!canSubmitVoucher ? 'bg-slate-300 text-slate-500 cursor-not-allowed' : 'bg-red-600 hover:bg-red-700 active:scale-[0.99]'}`}
+                            >
+                                {isSavingExpense ? (
+                                    <><div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin"></div> Đang lưu phiếu chi...</>
+                                ) : !expenseRows.some(r => Boolean(r.image)) ? (
+                                    <>Chụp ảnh chứng từ trước để lên phiếu chi</>
+                                ) : !canSubmitVoucher ? (
+                                    <>Nhập đủ Nội dung chi & Số tiền (&gt; 0đ) để lên phiếu chi</>
+                                ) : (
+                                    <><svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg> Lên phiếu chi ({readyRows.length})</>
+                                )}
+                            </button>
 
                         {/* Danh sách khoản chi đã lưu */}
                         <div className="bg-white rounded-xl shadow-sm border border-slate-200/80 p-4 mt-4">
@@ -1146,15 +1492,25 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                     <p className="text-center text-xs text-slate-400 py-4">Chưa có khoản chi nào</p>
                                 ) : (
                                     safeExpensesList.map(exp => (
-                                        <div key={exp.id} className="flex justify-between items-center p-3 bg-slate-50 rounded-lg border border-slate-100">
-                                            <div className="flex flex-col">
-                                                <span className="font-semibold text-slate-800 text-sm">{exp.note}</span>
-                                                <span className="text-xs text-slate-400">{String(exp.timestamp)} • Bởi: {exp.createdBy}</span>
+                                        <div key={exp.id} className="flex justify-between items-center p-3 bg-slate-50 rounded-lg border border-slate-100 gap-3">
+                                            <div className="flex items-center gap-3 min-w-0">
+                                                {exp.image && (
+                                                    <img
+                                                        src={getDirectDriveUrl(exp.image)}
+                                                        alt={exp.note}
+                                                        onClick={() => { setPreviewImages([exp.image]); setCurrentPreviewIndex(0); }}
+                                                        className="w-10 h-10 object-cover rounded-lg border border-slate-200 cursor-zoom-in shrink-0 bg-slate-900"
+                                                    />
+                                                )}
+                                                <div className="flex flex-col min-w-0">
+                                                    <span className="font-semibold text-slate-800 text-sm truncate">{exp.note}</span>
+                                                    <span className="text-xs text-slate-400">{String(exp.timestamp)} • Bởi: {exp.createdBy}</span>
+                                                </div>
                                             </div>
-                                            <div className="flex items-center gap-2">
+                                            <div className="flex items-center gap-2 shrink-0">
                                                 <span className="font-bold text-red-600 text-sm tabular-nums">-{Number(exp.amount).toLocaleString()}đ</span>
                                                 {exp.image && (
-                                                    <button onClick={() => { setPreviewImages([exp.image]); setCurrentPreviewIndex(0); }} className="text-blue-600 bg-blue-50 p-1.5 rounded-md hover:bg-blue-100">
+                                                    <button onClick={() => { setPreviewImages([exp.image]); setCurrentPreviewIndex(0); }} className="text-blue-600 bg-blue-50 p-1.5 rounded-md hover:bg-blue-100" title="Xem ảnh chứng từ">
                                                         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
                                                     </button>
                                                 )}
@@ -1172,7 +1528,8 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                             </div>
                         </div>
                     </div>
-                )}
+                );
+                })()}
 
                 {activeTab === 'SUMMARY' && (
                     <div className="max-w-3xl mx-auto w-full p-4 space-y-5 tabular-nums">
@@ -1256,12 +1613,12 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                         </div>
 
                         <div className="bg-white rounded-xl shadow-sm border border-slate-200/80 p-4">
-                            <h3 className="font-bold text-slate-800 mb-3 text-sm">Khoản chi hôm nay ({safeExpensesList.filter(e => isTodayDate(e.timestamp)).length})</h3>
+                            <h3 className="font-bold text-slate-800 mb-3 text-sm">Khoản chi hôm nay ({safeExpensesList.filter(e => isTodayDate(e.createdAt || e.timestamp)).length})</h3>
                             <div className="space-y-2 max-h-60 overflow-y-auto">
-                                {safeExpensesList.filter(e => isTodayDate(e.timestamp)).length === 0 ? (
+                                {safeExpensesList.filter(e => isTodayDate(e.createdAt || e.timestamp)).length === 0 ? (
                                     <p className="text-center text-xs text-slate-400 py-4">Chưa có khoản chi nào hôm nay</p>
                                 ) : (
-                                    safeExpensesList.filter(e => isTodayDate(e.timestamp)).map(exp => (
+                                    safeExpensesList.filter(e => isTodayDate(e.createdAt || e.timestamp)).map(exp => (
                                         <div key={exp.id} className="flex justify-between items-center p-3 bg-slate-50 rounded-lg border border-slate-100">
                                             <div className="flex flex-col">
                                                 <span className="font-semibold text-slate-800 text-sm">{exp.note}</span>
@@ -1343,12 +1700,48 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                 <div className="text-right"><div className="text-xs text-blue-700 font-semibold mb-0.5">Nhân viên phụ trách</div><div className="text-blue-900 font-semibold">{selectedOrder.driverName || 'Chưa gán'}</div></div>
                             </div>
                             <div className="space-y-4">
-                                <div><label className="text-xs font-semibold text-slate-500">Khách hàng</label><div className="font-bold text-slate-800 text-base">{selectedOrder.customerName}</div>{selectedOrder.customerPhone && <div className="text-slate-700 font-medium text-sm">{selectedOrder.customerPhone}</div>}<div className="text-slate-600 text-sm">{selectedOrder.address}</div></div>
+                                <div>
+                                    <label className="text-xs font-semibold text-slate-500">Khách hàng</label>
+                                    <div className="font-bold text-slate-800 text-base">{selectedOrder.customerName}</div>
+                                    {selectedOrder.customerPhone && <div className="text-blue-600 font-semibold text-sm mt-0.5">{selectedOrder.customerPhone}</div>}
+                                    <div className="text-slate-600 text-sm mt-0.5">{selectedOrder.address}</div>
+                                    {(selectedOrder.routeId || selectedOrder.completedAtFormatted || selectedOrder.createdAt) && (
+                                        <div className="text-xs text-slate-400 mt-1 flex flex-wrap gap-2">
+                                            {selectedOrder.routeId && <span className="bg-slate-100 text-slate-700 font-semibold px-2 py-0.5 rounded">{selectedOrder.routeId}</span>}
+                                            <span>{selectedOrder.completedAtFormatted || formatOrderShortDate(selectedOrder)}</span>
+                                        </div>
+                                    )}
+                                </div>
                                 <div className="flex justify-between border-t border-b border-slate-100 py-4">
-                                    <div><label className="text-xs font-semibold text-slate-500">Giá trị COD</label><div className="tabular-nums font-bold text-slate-800 text-base">{(selectedOrder.orderValue || 0).toLocaleString()} đ</div></div>
+                                    <div><label className="text-xs font-semibold text-slate-500">Giá trị đơn</label><div className="tabular-nums font-bold text-slate-800 text-base">{(selectedOrder.orderValue || 0).toLocaleString()} đ</div></div>
                                     <div><label className="text-xs font-semibold text-slate-500">Thực thu</label><div className="tabular-nums font-bold text-emerald-600 text-base">{(getOrderActualCOD(selectedOrder) ?? 0).toLocaleString()} đ</div></div>
                                     <div className="text-right"><label className="text-xs font-semibold text-slate-500">Hình thức</label><div className="text-slate-800 font-semibold text-sm">{formatPaymentMethod(selectedOrder.paymentMethod || selectedOrder.codTransaction?.method)}</div></div>
                                 </div>
+                                <div>
+                                    <label className="text-xs font-semibold text-slate-500 block mb-1">
+                                        Danh sách mặt hàng ({selectedOrder.items?.length || 0})
+                                    </label>
+                                    {selectedOrder.items && selectedOrder.items.length > 0 ? (
+                                        <ul className="list-disc pl-5 text-sm text-slate-700 space-y-0.5 bg-slate-50 p-3 rounded-lg border border-slate-100">
+                                            {selectedOrder.items.map((item, idx) => (
+                                                <li key={idx}>{item}</li>
+                                            ))}
+                                        </ul>
+                                    ) : (
+                                        <div className="text-xs text-slate-400 italic">Không có mô tả chi tiết mặt hàng</div>
+                                    )}
+                                </div>
+                                {selectedOrder.orderImage && (
+                                    <div>
+                                        <label className="text-xs font-semibold text-slate-500 block mb-1.5">Ảnh hóa đơn / kiện hàng</label>
+                                        <img
+                                            src={getDirectDriveUrl(selectedOrder.orderImage)}
+                                            alt="Ảnh hóa đơn"
+                                            onClick={() => { setPreviewImages([selectedOrder.orderImage as string]); setCurrentPreviewIndex(0); }}
+                                            className="w-full max-h-44 object-contain rounded-xl border border-slate-200 bg-slate-900 cursor-zoom-in"
+                                        />
+                                    </div>
+                                )}
                                 {selectedOrder.cancelReason && (
                                     <div className="bg-red-50 p-3 rounded-lg border border-red-200 text-xs text-red-700 font-medium">
                                         <b>Lý do sự cố / hủy:</b> {selectedOrder.cancelReason}
@@ -1365,7 +1758,12 @@ const AccountantDashboard: React.FC<AccountantDashboardProps> = ({ orders: initi
                                 <label className="text-xs font-semibold text-slate-500 mb-2 block">Hình ảnh xác thực (POD)</label>
                                 {selectedOrder.proofOfDelivery && selectedOrder.proofOfDelivery.imageUrl ? (
                                     <div className="group relative rounded-xl overflow-hidden border border-gray-200 shadow-sm bg-gray-900">
-                                        <img src={getDirectDriveUrl(selectedOrder.proofOfDelivery.imageUrl)} alt="Proof of Delivery" className="w-full h-auto max-h-[600px] object-contain mx-auto" />
+                                        <img
+                                            src={getDirectDriveUrl(selectedOrder.proofOfDelivery.imageUrl)}
+                                            alt="Proof of Delivery"
+                                            onClick={() => { setPreviewImages([selectedOrder.proofOfDelivery!.imageUrl]); setCurrentPreviewIndex(0); }}
+                                            className="w-full h-auto max-h-[600px] object-contain mx-auto cursor-zoom-in"
+                                        />
                                         <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/50 to-transparent p-4 pt-12 text-white">
                                             <div className="text-xs font-medium space-y-1">
                                                 <div className="flex items-center gap-1.5 text-gray-200">

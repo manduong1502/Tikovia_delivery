@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { getDatabase, ref, set, onValue, off, remove } from 'firebase/database';
+import { getDatabase, ref, set, onValue, remove } from 'firebase/database';
 import { APP_CONFIG, isServerMode } from '../../config';
 import { getAuthHeaders } from './authService';
 
@@ -51,22 +51,30 @@ export const sendDriverLocation = (
   }
 };
 
+// Chỉ hiển thị tài xế có tín hiệu GPS mới trong vòng 2 giờ gần nhất (loại bỏ các chấm vị trí cũ bị treo từ ngày trước)
+const LIVE_DRIVER_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+
 export const subscribeToDrivers = (callback: (drivers: any[]) => void) => {
   const driversRef = ref(db, 'drivers');
-  let firebaseDrivers: any[] = [];
 
   const unsubscribe = onValue(
     driversRef,
     (snapshot) => {
       const data = snapshot.val();
+      const now = Date.now();
       if (data) {
-        firebaseDrivers = Object.keys(data).map((key) => ({
-          id: key,
-          ...data[key]
-        }));
-        callback(firebaseDrivers);
+        const activeDrivers = Object.keys(data)
+          .map((key) => ({
+            id: key,
+            ...data[key]
+          }))
+          .filter((d) => {
+            if (!d.lat || !d.lng) return false;
+            const ts = Number(d.lastUpdated || 0);
+            return ts > 0 && now - ts <= LIVE_DRIVER_MAX_AGE_MS;
+          });
+        callback(activeDrivers);
       } else {
-        firebaseDrivers = [];
         callback([]);
       }
     },
@@ -80,14 +88,17 @@ export const subscribeToDrivers = (callback: (drivers: any[]) => void) => {
           if (res.ok) {
             const pgDrivers = await res.json();
             if (Array.isArray(pgDrivers)) {
+              const now = Date.now();
               callback(
-                pgDrivers.map((d: any) => ({
-                  id: d.driverId,
-                  name: d.driverName,
-                  lat: d.lat,
-                  lng: d.lng,
-                  lastUpdated: d.updatedAt ? new Date(d.updatedAt).getTime() : Date.now()
-                }))
+                pgDrivers
+                  .map((d: any) => ({
+                    id: d.driverId,
+                    name: d.driverName,
+                    lat: d.lat,
+                    lng: d.lng,
+                    lastUpdated: d.updatedAt ? new Date(d.updatedAt).getTime() : now
+                  }))
+                  .filter((d) => now - d.lastUpdated <= LIVE_DRIVER_MAX_AGE_MS)
               );
             }
           }
@@ -96,7 +107,11 @@ export const subscribeToDrivers = (callback: (drivers: any[]) => void) => {
     }
   );
 
-  return () => off(driversRef, 'value', unsubscribe);
+  return () => {
+    try {
+      unsubscribe();
+    } catch {}
+  };
 };
 
 export const removeDriverLocation = (driverId: string) => {
